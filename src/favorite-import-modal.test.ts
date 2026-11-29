@@ -92,4 +92,23 @@ describe('favorites import modal', () => {
         f.modal.close(); expect(await request.shouldContinue()).toBe(false); finish();
         await vi.waitFor(() => expect([...f.files.values()].some(text => text.includes('"taskId":9'))).toBe(true));
     });
+    it('shows miniapp rewarded video hint in completion status only when ad rewards remain and entries were quota-skipped', async () => {
+        const f = fixture(2); await read(f.modal);
+        vi.mocked(f.options.submit).mockImplementationOnce(async req => {
+            await req.onResult({ url: req.entries[0].url, status: 'created', taskId: 50 });
+            await req.onResult({ url: req.entries[1].url, status: 'quota_skipped', message: '额度不足，未导入（可在微信小程序看视频免费补额）' });
+            return { dailyQuota: 0, permanentQuota: 0, adRewardRemainingToday: 2, syncTriggered: true };
+        });
+        button(f.modal, '检查额度并导入全部选中项').click();
+        await vi.waitFor(() => expect(f.modal.contentEl.textContent).toContain('本次导入完成。额度不足的部分未提交；可在 Clip2MD 微信小程序观看激励视频免费补额（今日还可领 2 次）或开通 Lite 会员；未导入项可在补充额度后继续。'));
+        expect(f.modal.contentEl.textContent).toContain('额度不足，未导入 1');
+
+        vi.mocked(f.options.submit).mockImplementationOnce(async req => {
+            for (const [i, entry] of req.entries.entries()) await req.onResult({ url: entry.url, status: 'created', taskId: 60 + i });
+            return { dailyQuota: 2, permanentQuota: 0, adRewardRemainingToday: 2, syncTriggered: true };
+        });
+        button(f.modal, '继续未导入和失败项').click();
+        await vi.waitFor(() => expect(f.modal.contentEl.textContent).toContain('本次导入完成。额度不足的部分未提交；未导入项可在补充额度后继续。'));
+        expect(f.modal.contentEl.textContent).not.toContain('观看激励视频免费补额');
+    });
 });

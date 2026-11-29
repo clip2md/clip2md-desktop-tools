@@ -242,7 +242,10 @@ export class FavoriteImportModal extends Modal {
             }
             if (this.alive) {
                 const completed = draft.complete ? '本次导入完成' : '已导入已读取条目，收藏列表仍未读取完';
-                this.status.setText(`${response.stopped || completed}。额度不足的部分未提交；未导入项可在补充额度后继续。${response.syncTriggered ? '已触发同步，云端完成后按现有平台设置补充本地素材。' : ''}`);
+                const adHint = response.adRewardRemainingToday && response.adRewardRemainingToday > 0 && draft.entries.some(entry => entry.result?.status === 'quota_skipped')
+                    ? `可在 Clip2MD 微信小程序观看激励视频免费补额（今日还可领 ${response.adRewardRemainingToday} 次）或开通 Lite 会员；`
+                    : '';
+                this.status.setText(`${response.stopped || completed}。额度不足的部分未提交；${adHint}未导入项可在补充额度后继续。${response.syncTriggered ? '已触发同步，云端完成后按现有平台设置补充本地素材。' : ''}`);
             }
         } catch (error) { if (this.alive) this.status.setText(error instanceof Error ? error.message : '导入已暂停，已提交结果保留'); }
         finally { this.busy = false; if (this.alive) this.render(); }
