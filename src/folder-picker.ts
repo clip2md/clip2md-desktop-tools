@@ -109,7 +109,7 @@ export class FolderPickerModal extends Modal {
             input.disabled = this.creatingFolder;
             input.addEventListener("input", () => { this.newFolderName = input.value; });
             input.addEventListener("keydown", event => {
-                if (event.key === "Enter" && !event.isComposing) {
+                if (event.key === "Enter" && !event.isComposing && Reflect.get(event, "keyCode") !== 229) {
                     event.preventDefault();
                     void this.createFolder();
                 }

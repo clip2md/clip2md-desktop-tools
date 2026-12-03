@@ -1753,7 +1753,7 @@ export default class DesktopTools extends Plugin {
                 };
                 input.addEventListener('change', () => { void save(); });
                 input.addEventListener('keydown', event => {
-                    if (event.key === 'Enter') { event.preventDefault(); void save(); }
+                    if (event.key === 'Enter' && !event.isComposing && Reflect.get(event, 'keyCode') !== 229) { event.preventDefault(); void save(); }
                 });
             });
         }
