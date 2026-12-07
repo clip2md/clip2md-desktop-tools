@@ -23,8 +23,11 @@ export class PlatformSettingsView {
     private expanded=new Set<LoginPlatform>();
     private authenticated=new Set<LoginPlatform>();
     private featureUpdates=new Map<PlatformName,Array<()=>void>>();
+    private platformControls=new Map<PlatformName,(enabled:boolean)=>void>();
     private loginAttempts=new Map<LoginPlatform,symbol>();
+    private syncing=0;
     constructor(private root:HTMLElement,private options:Options) {}
+    private withSync<T>(fn:()=>T):T { this.syncing++; try{return fn();}finally{this.syncing--;} }
     private base(platform:LoginPlatform):PlatformName { return platform.startsWith('web:') ? 'web' : platform as PlatformName; }
     private setStatus(platform:LoginPlatform,text:string,state:'checking'|'authenticated'|'missing'|'expired'|'error'='error'):void {
         const row=this.accountRows.get(platform);
@@ -40,9 +43,12 @@ export class PlatformSettingsView {
     }
     private updateFeatures(platform:LoginPlatform):void { for(const update of this.featureUpdates.get(this.base(platform))||[])update(); }
     private rerender():void {
+        const previousOpen=new Map(Array.from(this.root.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]')).map(el=>[el.dataset.disclosure||'',el.open]));
         for(const controller of this.controllers.values())controller.abort();
-        this.controllers.clear();this.accountRows.clear();this.featureUpdates.clear();this.expanded.clear();
+        this.controllers.clear();this.accountRows.clear();this.featureUpdates.clear();this.platformControls.clear();this.expanded.clear();
         this.root.replaceChildren();this.render();
+        for(const details of Array.from(this.root.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]')))
+            if(previousOpen.get(details.dataset.disclosure||'')===true) details.open=true;
     }
     private domainEditor(panel:HTMLElement):void {
         panel.createEl('p',{text:'公开网页无需添加域名或登录。正文被登录拦截时会打开原站窗口；也可在此添加域名并保存本机登录态。',cls:'setting-item-description'});
@@ -71,7 +77,7 @@ export class PlatformSettingsView {
             const enabled=this.options.settings.platformEnabled[platform];
             const card=this.root.createDiv({cls:'clip2md-local-platform clip2md-settings-card'});
             card.dataset.platform=platform;
-            const optionsDetails=card.createEl('details',{cls:'clip2md-local-platform-details'});
+            const optionsDetails=card.createEl('details',{cls:'clip2md-local-platform-details',attr:{'data-disclosure':`platform-${platform}`}});
             optionsDetails.createEl('summary',{text:'登录与采集能力'});
             optionsDetails.hidden=!enabled||!this.options.available();
             const panel=optionsDetails.createDiv({cls:'clip2md-local-platform-options'});
@@ -83,25 +89,37 @@ export class PlatformSettingsView {
             card.insertBefore(row.settingEl,optionsDetails);
             const platformStatus=card.createEl('p',{text:enabled?(platform==='web'?'公开页面可直接采集':'登录状态检查中…'):'未启用',cls:'clip2md-local-platform-status',attr:{'aria-live':'polite'}});
             card.insertBefore(platformStatus,optionsDetails);
-            row.addToggle(toggle=>toggle.setValue(enabled).setDisabled(!this.options.available()).onChange(async value=>{
+            row.addToggle(toggle=>{
+                this.platformControls.set(platform,state=>{
+                    this.withSync(()=>toggle.setValue(state));
+                    optionsDetails.hidden=!state||!this.options.available();
+                    panel.hidden=!state||!this.options.available();
+                });
+                toggle.setValue(enabled).setDisabled(!this.options.available()).onChange(async value=>{
+                if(this.syncing>0)return;
                 const before=this.options.settings.platformEnabled[platform];
                 const beforeFlags={...this.options.settings.platforms[platform]};
+                const beforeConfigured=this.options.settings.platformConfigured[platform];
                 this.options.settings.platformEnabled[platform]=value;
-                if(platform==='web'&&value&&!Object.values(beforeFlags).some(Boolean))
+                if(platform==='web'&&value&&!beforeConfigured&&!Object.values(beforeFlags).some(Boolean)){
                     Object.assign(this.options.settings.platforms.web,{metadata:true,article:true,images:true});
+                    this.options.settings.platformConfigured.web=true;
+                }
                 try{if(platform==='web'&&value&&this.options.settings.platforms.web.metadata)await this.options.enableProperties?.();await this.options.save();}
-                catch{this.options.settings.platformEnabled[platform]=before;Object.assign(this.options.settings.platforms[platform],beforeFlags);toggle.setValue(before);return;}
-                panel.hidden=!value;
+                catch{this.options.settings.platformEnabled[platform]=before;Object.assign(this.options.settings.platforms[platform],beforeFlags);this.options.settings.platformConfigured[platform]=beforeConfigured;this.withSync(()=>toggle.setValue(before));return;}
+                panel.hidden=!value||!this.options.available();
                 const keys:LoginPlatform[]=platform==='web'?this.options.settings.webDomains.map(domain=>`web:${domain}` as const):[platform];
                 for(const key of keys) {
                     if(value){this.expanded.add(key);void this.refresh(key,true);}
                     else {this.expanded.delete(key);this.controllers.get(key)?.abort();this.authenticated.delete(key);this.loginAttempts.delete(key);}
                 }
+                if(!value){platformStatus.setText('未启用');delete platformStatus.dataset.state;}
+                else if(platform==='web'){platformStatus.setText('公开页面可直接采集');delete platformStatus.dataset.state;}
                 this.options.platformChanged(platform,value);
                 optionsDetails.hidden=!value||!this.options.available();
                 // Keep feature controls in sync with the default metadata selection.
                 for(const update of featureUpdates)update();
-            }));
+            });});
             const featureUpdates:Array<()=>void>=[];
             this.featureUpdates.set(platform,featureUpdates);
             panel.createEl('p',{text:platform==='web'?'使用 Defuddle 保存正文图文及基础信息；公开页面无需登录。':'登录后才能启用采集能力；开启来源属性时会同步更新笔记属性模板。',cls:'setting-item-description clip2md-local-feature-guide'});
@@ -113,13 +131,16 @@ export class PlatformSettingsView {
                 if(feature==='metadata')setting.setDesc(platform==='taobao'?'保存商品标题和来源；商品信息写入 Markdown 正文':platform==='web'?'保存 Defuddle 提取的标题、作者和发布时间':'补充标题、作者、发布时间和互动数据');
                 if(feature==='subtitles')setting.setDesc('优先原站字幕，无字幕时本地转写');
                 setting.addToggle(toggle=>{
-                    featureUpdates.push(()=>{toggle.setValue(this.options.settings.platforms[platform][feature]).setDisabled(!this.canUse(platform)||!supportsFeature(platform,feature));});
+                    featureUpdates.push(()=>{this.withSync(()=>toggle.setValue(this.options.settings.platforms[platform][feature]).setDisabled(!this.canUse(platform)||!supportsFeature(platform,feature)));});
                     toggle.setValue(this.options.settings.platforms[platform][feature]).setDisabled(!this.canUse(platform)||!supportsFeature(platform,feature)).onChange(async value=>{
-                        if(!this.canUse(platform)||!supportsFeature(platform,feature)){toggle.setValue(this.options.settings.platforms[platform][feature]);return;}
+                        if(this.syncing>0)return;
+                        if(!this.canUse(platform)||!supportsFeature(platform,feature)){this.withSync(()=>toggle.setValue(this.options.settings.platforms[platform][feature]));return;}
                         const before=this.options.settings.platforms[platform][feature];
+                        const beforeConfigured=this.options.settings.platformConfigured[platform];
                         this.options.settings.platforms[platform][feature]=value;
+                        this.options.settings.platformConfigured[platform]=true;
                         try{if(value&&feature==='metadata')await this.options.enableProperties?.();await this.options.save();if(value&&feature==='metadata')new Notice('来源属性已添加到主插件的笔记属性模板，可修改字段名称和属性值；后续采集优先保留你的修改。');}
-                        catch{this.options.settings.platforms[platform][feature]=before;toggle.setValue(before);}
+                        catch{this.options.settings.platforms[platform][feature]=before;this.options.settings.platformConfigured[platform]=beforeConfigured;this.withSync(()=>toggle.setValue(before));}
                     });
                 });
             }
@@ -162,20 +183,26 @@ export class PlatformSettingsView {
     }
     private async unlock(platform:LoginPlatform,profile:Extract<AccountProfile,{state:'authenticated'}>):Promise<void> {
         const scope=this.options.scope();
+        const base=this.base(platform);
         this.authenticated.add(platform);
-        const flags=this.options.settings.platforms[this.base(platform)];
+        const flags=this.options.settings.platforms[base];
         const before={...flags};
-        for(const feature of FEATURES)
-            if(!['web','zsxq'].includes(this.base(platform))&&supportsFeature(this.base(platform),feature)) flags[feature]=true;
-        const hasChanged=FEATURES.some(feature=>flags[feature]!==before[feature]);
-        if(hasChanged) {
-            try{await this.options.enableProperties?.();await this.options.save();}
-            catch{Object.assign(flags,before);this.authenticated.delete(platform);this.updateFeatures(platform);this.setStatus(platform,'来源属性模板或采集配置保存失败，请重试。','error');return;}
+        const beforeConfigured=this.options.settings.platformConfigured[base];
+        if(!beforeConfigured&&!['web','zsxq'].includes(base)) {
+            for(const feature of FEATURES)
+                if(supportsFeature(base,feature)) flags[feature]=true;
+            this.options.settings.platformConfigured[base]=true;
         }
-        this.options.platformChanged(this.base(platform),true);
+        const hasChanged=this.options.settings.platformConfigured[base]!==beforeConfigured
+            ||FEATURES.some(feature=>flags[feature]!==before[feature]);
+        if(hasChanged) {
+            try{if(flags.metadata&&!before.metadata)await this.options.enableProperties?.();await this.options.save();}
+            catch{Object.assign(flags,before);this.options.settings.platformConfigured[base]=beforeConfigured;this.authenticated.delete(platform);this.updateFeatures(platform);this.setStatus(platform,'来源属性模板或采集配置保存失败，请重试。','error');return;}
+        }
+        this.options.platformChanged(base,true);
         if(scope!==this.options.scope()){this.authenticated.delete(platform);this.updateFeatures(platform);return;}
-        if(!this.canUse(this.base(platform)))return;
-        const label=platform.startsWith('web:')?platform.slice(4):LOCAL_PLATFORM_LABELS[this.base(platform)];
+        if(!this.canUse(base))return;
+        const label=platform.startsWith('web:')?platform.slice(4):LOCAL_PLATFORM_LABELS[base];
         this.setStatus(platform,platform.startsWith('web:')?`${label} · 已保存本机登录态`:profile.sessionOnly?`${label} · 已登录：${profile.nickname}（本机登录态）`:`已登录：${profile.nickname}`,'authenticated');
         this.updateFeatures(platform);
     }
@@ -200,12 +227,9 @@ export class PlatformSettingsView {
         if(!this.options.settings.platformEnabled[base])return;
         this.options.settings.platformEnabled[base]=false;
         this.authenticated.delete(platform);this.expanded.delete(platform);this.controllers.get(platform)?.abort();
+        if(this.alive){this.platformControls.get(base)?.(false);this.updateFeatures(platform);}
         try{await this.options.save();}catch{/* Keep the in-memory lock even if persistence is temporarily unavailable. */}
         this.options.platformChanged(base,false);
-        if(this.alive){
-            const panel=this.accountRows.get(platform)?.parentElement?.parentElement?.querySelector<HTMLElement>('.clip2md-local-platform-options');
-            if(panel)panel.hidden=true;
-        }
     }
     async refresh(platform:LoginPlatform,promptLogin=false):Promise<void> {
         if(!this.alive || !this.options.available() || !this.expanded.has(platform))return;
@@ -231,15 +255,17 @@ export class PlatformSettingsView {
         finally{window.clearTimeout(timeout);if(this.controllers.get(platform)===controller)this.controllers.delete(platform);}
     }
     expired(platform:LoginPlatform):void {
-        this.controllers.get(platform)?.abort();this.authenticated.delete(platform);this.updateFeatures(platform);
+        this.controllers.get(platform)?.abort();this.authenticated.delete(platform);
         const base=this.base(platform);
-        if(base==='web'){this.setStatus(platform,'需要重新登录；公开页面仍可直接剪藏。','expired');return;}
+        if(base==='web'){this.updateFeatures(platform);this.setStatus(platform,'需要重新登录；公开页面仍可直接剪藏。','expired');return;}
         if(this.options.settings.platformEnabled[base]){
             this.options.settings.platformEnabled[base]=false;
+            this.platformControls.get(base)?.(false);
             void this.options.save().catch(()=>undefined);
             this.options.platformChanged(base,false);
         }
+        this.updateFeatures(platform);
         this.setStatus(platform,'登录已失效，请重新登录；平台已自动关闭。','expired');
     }
-    dispose():void {this.alive=false;this.authenticated.clear();this.loginAttempts.clear();for(const p of this.featureUpdates.keys())this.updateFeatures(p as LoginPlatform);for(const [platform] of this.accountRows)this.setStatus(platform,'登录状态待检查，请重新打开设置页。','checking');for(const controller of this.controllers.values())controller.abort();this.controllers.clear();this.accountRows.clear();}
+    dispose():void {this.alive=false;this.authenticated.clear();this.loginAttempts.clear();for(const p of this.featureUpdates.keys())this.updateFeatures(p as LoginPlatform);for(const [platform] of this.accountRows)this.setStatus(platform,'登录状态待检查，请重新打开设置页。','checking');for(const controller of this.controllers.values())controller.abort();this.controllers.clear();this.accountRows.clear();this.platformControls.clear();}
 }

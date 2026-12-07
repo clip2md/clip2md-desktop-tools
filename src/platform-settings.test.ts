@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import {beforeEach,afterEach,describe,expect,it,vi} from 'vitest';
-const controls=vi.hoisted(()=>({toggles:[] as Array<{name:string;value:boolean;disabled:boolean;change?:(value:boolean)=>Promise<void>}>}));
-vi.mock('obsidian',()=>({Notice:vi.fn(),Setting:class {
+const controls=vi.hoisted(()=>({notice:vi.fn(),toggles:[] as Array<{name:string;value:boolean;disabled:boolean;change?:(value:boolean)=>Promise<void>}>}));
+vi.mock('obsidian',()=>({Notice:controls.notice,Setting:class {
     settingEl:HTMLElement;private name='';
     constructor(parent:HTMLElement){this.settingEl=document.createElement('div');parent.appendChild(this.settingEl);}
     setName(value:string){this.name=value;this.settingEl.textContent=value;return this;}
     setDesc(value:string){const el=document.createElement('small');el.textContent=value;this.settingEl.appendChild(el);return this;}
-    addToggle(fn:(toggle:unknown)=>void){const row={name:this.name,value:false,disabled:false,change:undefined as ((v:boolean)=>Promise<void>)|undefined};controls.toggles.push(row);const toggle={setValue:(value:boolean)=>{row.value=value;return toggle;},setDisabled:(value:boolean)=>{row.disabled=value;return toggle;},onChange:(f:(v:boolean)=>Promise<void>)=>{row.change=f;return toggle;}};fn(toggle);return this;}
+    addToggle(fn:(toggle:unknown)=>void){const row={name:this.name,value:false,disabled:false,change:undefined as ((v:boolean)=>Promise<void>)|undefined};controls.toggles.push(row);const toggle={setValue:(value:boolean)=>{const changed=row.value!==value;row.value=value;if(changed)void row.change?.(value);return toggle;},setDisabled:(value:boolean)=>{row.disabled=value;return toggle;},onChange:(f:(v:boolean)=>Promise<void>)=>{row.change=f;return toggle;}};fn(toggle);return this;}
     addButton(fn:(button:unknown)=>void){const element=document.createElement('button');this.settingEl.appendChild(element);const button={setButtonText:(text:string)=>{element.textContent=text;return button;},setDisabled:(value:boolean)=>{element.disabled=value;return button;},onClick:(action:()=>void)=>{element.onclick=action;return button;}};fn(button);return this;}
 }}));
 import {PlatformSettingsView} from './platform-settings';
@@ -15,7 +15,7 @@ import type {AccountProfile} from './account-profile';
 function dom(){
     Object.assign(HTMLElement.prototype,{
         createDiv(this:HTMLElement,options?:{cls?:string}){const el=document.createElement('div');el.className=options?.cls||'';this.appendChild(el);return el;},
-        createEl(this:HTMLElement,tag:string,options?:{text?:string;attr?:Record<string,string>}){const el=document.createElement(tag);el.textContent=options?.text||'';for(const [key,value] of Object.entries(options?.attr||{}))el.setAttribute(key,value);this.appendChild(el);return el;},
+        createEl(this:HTMLElement,tag:string,options?:{text?:string;cls?:string;attr?:Record<string,string>}){const el=document.createElement(tag);if(options?.cls)el.className=options.cls;el.textContent=options?.text||'';for(const [key,value] of Object.entries(options?.attr||{}))el.setAttribute(key,value);this.appendChild(el);return el;},
         setText(this:HTMLElement,text:string){this.textContent=text;},
     });
 }
@@ -25,7 +25,7 @@ function fixture(raw:unknown={},available=true){
     const view=new PlatformSettingsView(root,options);view.render();return {root,settings,options,view,scope:(value:string)=>{scope=value;}};
 }
 const flush=async()=>{for(let i=0;i<15;i++)await Promise.resolve();};
-beforeEach(()=>{dom();controls.toggles=[];vi.useFakeTimers();});
+beforeEach(()=>{dom();controls.toggles=[];controls.notice.mockReset();vi.useFakeTimers();});
 afterEach(()=>{document.body.innerHTML='';vi.clearAllTimers();vi.useRealTimers();});
 describe('local clipping platform settings',()=>{
     it('adds the main property template when enabling source properties and rolls back on failure',async()=>{
@@ -163,7 +163,116 @@ describe('local clipping platform settings',()=>{
     it('migrates configured platforms and preserves feature preferences on platform disable',async()=>{
         const f=fixture({platforms:{bilibili:{metadata:true,video:true}}});await controls.toggles.find(toggle=>toggle.name==='B站')!.change!(false);
         expect(f.settings.platformEnabled.bilibili).toBe(false);expect(f.settings.platforms.bilibili.video).toBe(true);
-        expect(validPreferences({platformEnabled:{bilibili:'invalid'}})).toBe(false);f.view.dispose();
+        expect(validPreferences({platformEnabled:{bilibili:'invalid'}})).toBe(false);
+        expect(validPreferences({platformConfigured:{bilibili:'invalid'}})).toBe(false);
+        expect(validPreferences({platformConfigured:{bilibili:true}})).toBe(true);f.view.dispose();
+    });
+    it.each(['bilibili','douyin','xiaohongshu'] as const)('keeps disabled features off across refresh, re-login, disable/re-enable and reopen for %s',async platform=>{
+        const f=fixture();
+        const enableProperties=vi.fn(async()=>{});
+        Object.assign(f.options,{enableProperties});
+        const label={bilibili:'B站',douyin:'抖音',xiaohongshu:'小红书'}[platform];
+        const card=()=>f.root.querySelector(`[data-platform="${platform}"]`)!;
+        const headerIndex=controls.toggles.findIndex(t=>t.name===label);
+        const featureToggles=controls.toggles.slice(headerIndex+1,headerIndex+1+FEATURES.filter(feature=>supportsFeature(platform,feature)).length);
+        // First activation initializes all supported features to true and marks platformConfigured without re-entrant saves or metadata notices.
+        controls.toggles[headerIndex].value=true;
+        await controls.toggles[headerIndex].change!(true);await flush();
+        expect(f.settings.platformConfigured[platform]).toBe(true);
+        expect(f.settings.platforms[platform]).toMatchObject({metadata:true,article:true,video:true,comments:true,subtitles:true,images:true});
+        expect(f.options.save).toHaveBeenCalledTimes(2);
+        expect(enableProperties).toHaveBeenCalledTimes(1);
+        expect(controls.notice).not.toHaveBeenCalled();
+        // Disable video and comments independently.
+        const videoToggle=featureToggles.find(t=>t.name==='视频／音频')!;
+        const commentsToggle=featureToggles.find(t=>t.name==='评论')!;
+        videoToggle.value=false;await videoToggle.change!(false);
+        commentsToggle.value=false;await commentsToggle.change!(false);
+        expect(f.settings.platforms[platform]).toMatchObject({metadata:true,article:true,video:false,comments:false,subtitles:true,images:true});
+        // Refreshing status must not reset user-disabled toggles or trigger extra saves/property updates.
+        f.options.save.mockClear();enableProperties.mockClear();controls.notice.mockClear();
+        await f.view.refresh(platform);await flush();
+        expect(f.settings.platforms[platform]).toMatchObject({metadata:true,article:true,video:false,comments:false,subtitles:true,images:true});
+        expect(videoToggle.value).toBe(false);expect(commentsToggle.value).toBe(false);
+        expect(f.options.save).not.toHaveBeenCalled();expect(enableProperties).not.toHaveBeenCalled();expect(controls.notice).not.toHaveBeenCalled();
+        // Re-logging in must not reset user-disabled toggles.
+        f.options.login.mockResolvedValue({state:'authenticated',nickname:'重新登录账号'} as never);
+        [...card().querySelectorAll('button')].find(b=>b.textContent==='登录 / 重新登录')!.click();await flush();
+        expect(f.settings.platforms[platform]).toMatchObject({metadata:true,article:true,video:false,comments:false,subtitles:true,images:true});
+        expect(f.options.save).not.toHaveBeenCalled();expect(enableProperties).not.toHaveBeenCalled();
+        // Turning the platform off and back on must preserve disabled toggles.
+        controls.toggles[headerIndex].value=false;await controls.toggles[headerIndex].change!(false);
+        controls.toggles[headerIndex].value=true;await controls.toggles[headerIndex].change!(true);await flush();
+        expect(f.settings.platforms[platform]).toMatchObject({metadata:true,article:true,video:false,comments:false,subtitles:true,images:true});
+        // Reopening the settings view with persisted settings must preserve disabled toggles.
+        const persisted=JSON.parse(JSON.stringify(f.settings));
+        f.view.dispose();controls.toggles=[];
+        const reopened=fixture(persisted);await flush();
+        expect(reopened.settings.platforms[platform]).toMatchObject({metadata:true,article:true,video:false,comments:false,subtitles:true,images:true});
+        reopened.view.dispose();
+    });
+    it('keeps all features off when user explicitly disables every capability on an enabled platform',async()=>{
+        const f=fixture();
+        const headerIndex=controls.toggles.findIndex(t=>t.name==='B站');
+        const featureToggles=controls.toggles.slice(headerIndex+1,headerIndex+1+FEATURES.filter(feature=>supportsFeature('bilibili',feature)).length);
+        controls.toggles[headerIndex].value=true;await controls.toggles[headerIndex].change!(true);await flush();
+        for(const toggle of featureToggles){toggle.value=false;await toggle.change!(false);}
+        expect(Object.values(f.settings.platforms.bilibili).every(flag=>flag===false)).toBe(true);
+        await f.view.refresh('bilibili');await flush();
+        expect(Object.values(f.settings.platforms.bilibili).every(flag=>flag===false)).toBe(true);
+        const persisted=JSON.parse(JSON.stringify(f.settings));
+        f.view.dispose();controls.toggles=[];
+        const reopened=fixture(persisted);await flush();
+        expect(Object.values(reopened.settings.platforms.bilibili).every(flag=>flag===false)).toBe(true);
+        reopened.view.dispose();
+    });
+    it('preserves partial legacy platform feature preferences without platformConfigured on account refresh',async()=>{
+        const f=fixture({platformEnabled:{bilibili:true},platforms:{bilibili:{metadata:true,article:true,video:false,comments:false,subtitles:true,images:true}}});
+        await flush();
+        expect(f.settings.platformConfigured.bilibili).toBe(true);
+        expect(f.settings.platforms.bilibili).toMatchObject({metadata:true,article:true,video:false,comments:false,subtitles:true,images:true});
+        expect(f.options.save).not.toHaveBeenCalled();
+        f.view.dispose();
+    });
+    it('rolls back feature toggle and platformConfigured on save failure without re-entrant onChange saves',async()=>{
+        const f=fixture({platformEnabled:{zsxq:true}});await flush();
+        expect(f.settings.platformConfigured.zsxq).toBe(false);
+        const headerIndex=controls.toggles.findIndex(t=>t.name==='知识星球');
+        const metadataToggle=controls.toggles[headerIndex+1];
+        f.options.save.mockRejectedValueOnce(new Error('disk full'));
+        metadataToggle.value=true;await metadataToggle.change!(true);await flush();
+        expect(f.settings.platforms.zsxq.metadata).toBe(false);
+        expect(f.settings.platformConfigured.zsxq).toBe(false);
+        expect(metadataToggle.value).toBe(false);
+        expect(f.options.save).toHaveBeenCalledTimes(1);
+        expect(controls.notice).not.toHaveBeenCalled();
+        f.view.dispose();
+    });
+    it('syncs the platform header toggle and status in place on login cancellation, expiration and manual disable without duplicate saves',async()=>{
+        const f=fixture();f.options.profile.mockResolvedValue({state:'missing'});f.options.login.mockResolvedValue(false);
+        const header=controls.toggles.find(t=>t.name==='B站')!;
+        const card=f.root.querySelector('[data-platform="bilibili"]')!;
+        const details=card.querySelector<HTMLDetailsElement>('.clip2md-local-platform-details')!;
+        const status=card.querySelector('.clip2md-local-platform-status')!;
+        header.value=true;await header.change!(true);await flush();
+        expect(f.settings.platformEnabled.bilibili).toBe(false);
+        expect(header.value).toBe(false);
+        expect(details.hidden).toBe(true);
+        // Must not be clobbered to '未启用' by re-entrant setValue -> onChange.
+        expect(status.textContent).toBe('登录尚未完成，平台已关闭');
+        expect(f.options.save).toHaveBeenCalledTimes(2);
+        f.options.profile.mockResolvedValue({state:'authenticated',nickname:'有效账号'});
+        header.value=true;await header.change!(true);await flush();
+        expect(header.value).toBe(true);expect(details.hidden).toBe(false);
+        f.options.save.mockClear();
+        f.view.expired('bilibili');await flush();
+        expect(header.value).toBe(false);expect(details.hidden).toBe(true);
+        expect(status.textContent).toBe('登录已失效，请重新登录；平台已自动关闭。');
+        expect(f.options.save).toHaveBeenCalledTimes(1);
+        header.value=true;await header.change!(true);await flush();
+        header.value=false;await header.change!(false);
+        expect(status.textContent).toBe('未启用');
+        f.view.dispose();
     });
 });
 

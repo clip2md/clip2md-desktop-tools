@@ -16,6 +16,7 @@ export type Feature = (typeof FEATURES)[number];
 export interface DesktopSettings {
     platforms: Record<PlatformName, Record<Feature, boolean>>;
     platformEnabled: Record<PlatformName, boolean>;
+    platformConfigured: Record<PlatformName, boolean>;
     materialFolder: string;
     webDomains: string[];
     whisper: string;
@@ -40,6 +41,11 @@ export function normalizeSettings(raw: unknown): DesktopSettings {
         platformEnabled: Object.fromEntries(PLATFORMS.map(p => [p,
             typeof v.platformEnabled?.[p] === "boolean" ? v.platformEnabled[p] : FEATURES.some(f => v.platforms?.[p]?.[f] === true),
         ])) as DesktopSettings["platformEnabled"],
+        platformConfigured: Object.fromEntries(PLATFORMS.map(p => [p,
+            typeof v.platformConfigured?.[p] === "boolean"
+                ? v.platformConfigured[p]
+                : FEATURES.some(f => v.platforms?.[p]?.[f] === true),
+        ])) as DesktopSettings["platformConfigured"],
         webDomains: [...new Set((Array.isArray(v.webDomains) ? v.webDomains : []).map(value => typeof value === 'string' ? normalizeWebDomain(value) : '').filter(Boolean))],
         materialFolder: typeof v.materialFolder === 'string' ? v.materialFolder.trim().replace(/\\/g, '/') : '',
         whisper: typeof v.whisper === "string" ? v.whisper : "",
@@ -196,6 +202,7 @@ export function validPreferences(value: unknown): boolean {
         if (v[name] !== undefined && typeof v[name] !== "string")
             return false;
     if (v.platformEnabled !== undefined && (!v.platformEnabled || typeof v.platformEnabled !== "object" || Array.isArray(v.platformEnabled) || Object.values(v.platformEnabled).some(flag => typeof flag !== "boolean"))) return false;
+    if (v.platformConfigured !== undefined && (!v.platformConfigured || typeof v.platformConfigured !== "object" || Array.isArray(v.platformConfigured) || Object.values(v.platformConfigured).some(flag => typeof flag !== "boolean"))) return false;
     if (v.platforms !== undefined) {
         if (!v.platforms ||
             typeof v.platforms !== "object" ||

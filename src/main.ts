@@ -165,7 +165,7 @@ export default class DesktopTools extends Plugin {
         ffmpegCapabilities: "not-checked",
         ytdlpCapabilities: "not-checked",
     };
-    private async savePreferences(): Promise<void> {
+    private async savePreferences(options: { refreshViews?: boolean; excludeContainer?: HTMLElement } = {}): Promise<void> {
         if (this.configurationCleared)
             return;
         this.sessions?.setWebDomains?.(this.settings.webDomains);
@@ -174,7 +174,8 @@ export default class DesktopTools extends Plugin {
         await this.retainedConfig?.save(shared);
         this.app.saveLocalStorage(`clip2md-tools-${device}`, { ffmpeg, ytdlp, whisper, whisperModel, language, asrTimeoutMinutes });
         await this.saveData(shared);
-        this.refreshSettingsViews();
+        if (options.refreshViews)
+            this.refreshSettingsViews(options.excludeContainer);
         this.updateStatus(this.status);
     }
     async onExternalSettingsChange(): Promise<void> {
@@ -185,7 +186,7 @@ export default class DesktopTools extends Plugin {
         }
         const paths = { ffmpeg: this.settings.ffmpeg, ytdlp: this.settings.ytdlp, whisper: this.settings.whisper, whisperModel: this.settings.whisperModel, language: this.settings.language, asrTimeoutMinutes: this.settings.asrTimeoutMinutes };
         this.settings = { ...normalizeSettings(raw), ...paths };
-        await this.savePreferences();
+        await this.savePreferences({ refreshViews: true });
     }
     private async dependencyGuide(): Promise<void> {
         const modal = new Modal(this.app);
@@ -216,15 +217,26 @@ export default class DesktopTools extends Plugin {
     private status = "等待 Clip2MD 主插件";
     private statusElements = new Set<HTMLElement>();
     private settingsViews = new Map<HTMLElement, () => void>();
+    private pendingRefreshContainers = new Set<HTMLElement>();
     private viewRefreshPending = false;
     private dependencySignature = '';
-    private refreshSettingsViews(): void {
-        if (this.viewRefreshPending || !this.settingsViews.size) return;
+    private refreshSettingsViews(excludeContainer?: HTMLElement): void {
+        let queued = false;
+        for (const container of this.settingsViews.keys()) {
+            if (container !== excludeContainer) {
+                this.pendingRefreshContainers.add(container);
+                queued = true;
+            }
+        }
+        if (!queued || this.viewRefreshPending) return;
         this.viewRefreshPending = true;
         window.setTimeout(() => {
             this.viewRefreshPending = false;
+            const targets = [...this.pendingRefreshContainers];
+            this.pendingRefreshContainers.clear();
             if (!this.alive) return;
-            for (const container of [...this.settingsViews.keys()]) {
+            for (const container of targets) {
+                if (!this.settingsViews.has(container)) continue;
                 if (container.isConnected) this.renderSettings(container);
                 else this.settingsViews.get(container)?.();
             }
@@ -471,6 +483,7 @@ export default class DesktopTools extends Plugin {
             });
         for (const cleanup of this.settingsViews.values()) cleanup();
         this.settingsViews.clear();
+        this.pendingRefreshContainers.clear();
         this.statusElements.clear();
         this.setupViews.clear();
     }
@@ -482,9 +495,12 @@ export default class DesktopTools extends Plugin {
             /* Optional listeners never stop the queue. */
         }
     }
+    private currentDependencySignature(message = this.status): string {
+        return `${!!this.bridge}:${!!this.scope}:${this.manuallyEnabled}:${message.includes('协议不兼容')}`;
+    }
     private updateStatus(message: string): void {
         this.status = message;
-        const signature = `${!!this.bridge}:${!!this.scope}:${this.manuallyEnabled}:${message.includes('协议不兼容')}`;
+        const signature = this.currentDependencySignature(message);
         if (signature !== this.dependencySignature) { this.dependencySignature = signature; this.refreshSettingsViews(); }
         if (!this.alive)
             return;
@@ -679,12 +695,14 @@ export default class DesktopTools extends Plugin {
         }
     }
     private async enqueuePlatformArticles(platform: PlatformName): Promise<void> {
-        if(!this.bridge||!this.scope||!this.manuallyEnabled)return;
+        if(!this.bridge||!this.scope||!this.manuallyEnabled||!this.settings.platformEnabled[platform]||!this.settings.platforms[platform].article)return;
+        const expectedScope=this.scope;
         const tasks=await this.bridge.listTasks();
+        if(!this.alive||!this.bridge||!this.manuallyEnabled||this.scope!==expectedScope||!this.settings.platformEnabled[platform]||!this.settings.platforms[platform].article)return;
         for(const context of tasks) {
-            if(platformFor(context.sourceUrl)!==platform||context.bindingScope!==this.scope)continue;
+            if(platformFor(context.sourceUrl)!==platform||context.bindingScope!==expectedScope)continue;
             const key=taskKey(context);
-            if(!this.state.jobs.some(job=>job.context.bindingScope===this.scope&&taskKey(job.context)===key&&job.feature==='article'&&['queued','waiting-auth','running','waiting-write','complete'].includes(job.status)))
+            if(!this.state.jobs.some(job=>job.context.bindingScope===expectedScope&&taskKey(job.context)===key&&job.feature==='article'&&['queued','waiting-auth','running','waiting-write','complete'].includes(job.status)))
                 enqueue(this.state,context,'article');
         }
         this.persist();this.drain();
@@ -1178,7 +1196,7 @@ export default class DesktopTools extends Plugin {
                 }
             } catch { /* Ignore stale source identities. */ }
         }
-        void this.savePreferences().catch(() => undefined);
+        void this.savePreferences({ refreshViews: true }).catch(() => undefined);
         this.persist();
     }
     /** Backward-compatible test and extension hook retained for older runtimes. */
@@ -1531,14 +1549,14 @@ export default class DesktopTools extends Plugin {
         }).open();
     }
     private loginWork = new Map<LoginPlatform, Promise<AccountProfile | false>>();
-    private login(platform: LoginPlatform, targetUrl?: string): Promise<AccountProfile | false> {
+    private login(platform: LoginPlatform, targetUrl?: string, excludeContainer?: HTMLElement): Promise<AccountProfile | false> {
         const existing=this.loginWork.get(platform);
         if(existing)return existing;
-        const work=this.performLogin(platform,targetUrl).finally(()=>{if(this.loginWork.get(platform)===work)this.loginWork.delete(platform);});
+        const work=this.performLogin(platform,targetUrl,excludeContainer).finally(()=>{if(this.loginWork.get(platform)===work)this.loginWork.delete(platform);});
         this.loginWork.set(platform,work);
         return work;
     }
-    private async performLogin(platform: LoginPlatform, targetUrl?: string): Promise<AccountProfile | false> {
+    private async performLogin(platform: LoginPlatform, targetUrl?: string, excludeContainer?: HTMLElement): Promise<AccountProfile | false> {
         if (!this.bridge || !this.manuallyEnabled || !this.scope || this.updatePaused || this.bridge.updatePaused?.()) {
             new Notice("请先启用并绑定主插件，或等待更新完成");
             return false;
@@ -1635,7 +1653,7 @@ export default class DesktopTools extends Plugin {
                         if (generic && !this.settings.webDomains.includes(platform.slice(4))) {
                             registeringDomain = true;
                             this.settings.webDomains.push(platform.slice(4));
-                            await this.savePreferences();
+                            await this.savePreferences({ refreshViews: true, excludeContainer });
                             controller.signal.throwIfAborted();
                             if (this.scope !== expectedScope) throw new Error('主插件绑定已变化，请重新授权');
                         }
@@ -1657,7 +1675,7 @@ export default class DesktopTools extends Plugin {
                             if (registeringDomain) {
                                 this.settings.webDomains = this.settings.webDomains.filter(domain => domain !== platform.slice(4));
                                 this.sessions.setWebDomains(this.settings.webDomains);
-                                await this.savePreferences().catch(() => undefined);
+                                await this.savePreferences({ refreshViews: true, excludeContainer }).catch(() => undefined);
                             }
                         }
                         if (!controller.signal.aborted && !closed) {
@@ -1710,7 +1728,7 @@ export default class DesktopTools extends Plugin {
         modal.onClose=()=>cleanup?.();
         modal.open();
     }
-    private renderProcessingLimits(container: HTMLElement): void {
+    private renderProcessingLimits(container: HTMLElement, settingsContainer?: HTMLElement): void {
         const limits = [
             { key: 'asrTimeoutMinutes', name: '单任务转写上限（分钟）', max: 240, scale: 1 },
             { key: 'commentLimit', name: '一级评论数量上限（1–1000）', max: 1000, scale: 1 },
@@ -1744,7 +1762,7 @@ export default class DesktopTools extends Plugin {
                     if (next === previous) { row.setDesc(help); return; }
                     input.disabled = true;
                     this.settings[key] = next;
-                    try { await this.savePreferences(); row.setDesc(help); }
+                    try { await this.savePreferences(settingsContainer ? { refreshViews: true, excludeContainer: settingsContainer } : {}); row.setDesc(help); }
                     catch {
                         this.settings[key] = previous;
                         text.setValue(String(previous / scale));
@@ -1790,6 +1808,8 @@ export default class DesktopTools extends Plugin {
         return () => this.setupViews.delete(refresh);
     }
     renderSettings(container: HTMLElement, standalone = true): () => void {
+        this.pendingRefreshContainers.delete(container);
+        this.dependencySignature = this.currentDependencySignature();
         const scroll = container.scrollTop;
         const activeElement = container.contains(document.activeElement) ? document.activeElement : null;
         const focused = activeElement?.getAttribute('data-control');
@@ -1850,7 +1870,7 @@ export default class DesktopTools extends Plugin {
                 this.renderSettings(container);
             })).settingEl.classList.add('clip2md-desktop-primary-setting');
         const restoreDisabled = () => { restoreView(); };
-        const cleanup = () => { dependencyCleanup(); accountCleanup?.(); if (this.settingsViews.get(container) === cleanup) this.settingsViews.delete(container); };
+        const cleanup = () => { dependencyCleanup(); accountCleanup?.(); this.pendingRefreshContainers.delete(container); if (this.settingsViews.get(container) === cleanup) this.settingsViews.delete(container); };
         this.settingsViews.set(container, cleanup);
         if (!this.manuallyEnabled) {
             const overview = runtimeRoot.createDiv({ cls: 'clip2md-desktop-overview clip2md-desktop-disabled-overview' });
@@ -1887,11 +1907,12 @@ export default class DesktopTools extends Plugin {
         let materialInput: HTMLInputElement | undefined;
         materialSetting.addText(text => {
             materialInput = text.inputEl;
+            text.inputEl.dataset.control = 'material-folder';
             text.setPlaceholder('默认：主笔记目录/_local').setValue(this.settings.materialFolder).onChange(async value=>{
                 if(!validMaterialFolder(value)){new Notice('请填写知识库内相对目录，不能包含 .. 或系统绝对路径');return;}
                 const before=this.settings.materialFolder;
                 this.settings.materialFolder=value.trim().replace(/\\/g,'/');
-                try{await this.savePreferences();}
+                try{await this.savePreferences({ refreshViews: true, excludeContainer: container });}
                 catch{this.settings.materialFolder=before;text.setValue(before);new Notice('资料目录保存失败，请重试');}
             });
         });
@@ -1902,7 +1923,7 @@ export default class DesktopTools extends Plugin {
                 const before = this.settings.materialFolder;
                 this.settings.materialFolder = value;
                 if (materialInput) materialInput.value = value;
-                void this.savePreferences().catch(() => {
+                void this.savePreferences({ refreshViews: true, excludeContainer: container }).catch(() => {
                     this.settings.materialFolder = before;
                     if (materialInput) materialInput.value = before;
                     new Notice('资料目录保存失败，请重试');
@@ -1916,7 +1937,7 @@ export default class DesktopTools extends Plugin {
             settings:this.settings,
             available:()=>this.alive && this.manuallyEnabled && !!this.bridge && !!this.scope,
             scope:()=>this.scope,
-            save:()=>this.savePreferences(),
+            save:()=>this.savePreferences({ refreshViews: true, excludeContainer: container }),
             enableProperties:async()=>{await this.bridge?.enableSourceProperties?.();},
             platformChanged:(platform,enabled)=>{
                 if(enabled)void this.enqueuePlatformArticles(platform);
@@ -1928,16 +1949,21 @@ export default class DesktopTools extends Plugin {
                     this.persist();
                 }
             },
-            login:(platform,targetUrl)=>this.login(platform,targetUrl),
+            login:(platform,targetUrl)=>this.login(platform,targetUrl,container),
             revoke:async platform=>{await this.sessions.revoke(platform);this.active?.abort();this.logger?.log("auth.revoked",{platform});},
             profile:(platform,signal)=>readAccountProfile(this.sessions,platform,signal),
             importFavorites: this.bridge?.submitFavoriteLinks ? platform => this.openFavoriteImport(platform) : undefined,
         });
         this.profileViews.add(platforms);
         platforms.render();
+        if (hadDisclosures) {
+            for (const details of Array.from(platformRoot.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]'))) {
+                details.open = previousOpen.get(details.dataset.disclosure || '') === true;
+            }
+        }
         const saveAdvanced = disclosure('limits', '处理上限');
         saveSection.appendChild(saveAdvanced);
-        this.renderProcessingLimits(saveAdvanced);
+        this.renderProcessingLimits(saveAdvanced, container);
         new Setting(saveSection).setName("已有笔记补充").setDesc('选择已同步笔记，补充本地资料。').addButton((b) => b.setButtonText("选择笔记").onClick(() => {
             void this.chooseTask();
         }));
@@ -2035,7 +2061,7 @@ export default class DesktopTools extends Plugin {
             this.app.saveLocalStorage(`clip2md-tools-${deviceId(this.app)}`, null);
             await this.saveData({});
         });
-        const enabledCleanup=()=>{cleanup();toolsCleanup();platforms.dispose();this.profileViews.delete(platforms);this.statusElements.delete(status);};
+        const enabledCleanup=()=>{cleanup();toolsCleanup();platforms.dispose();this.profileViews.delete(platforms);this.statusElements.delete(status);this.pendingRefreshContainers.delete(container);if (this.settingsViews.get(container) === enabledCleanup) this.settingsViews.delete(container);};
         this.settingsViews.set(container,enabledCleanup);
         restoreView();
         return () => this.settingsViews.get(container)?.();
