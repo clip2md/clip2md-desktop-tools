@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { bilibiliSubtitleMarkdown } from "./bilibili-subtitles";
-import { bilibiliLink, type SiteReaders } from "./site-link";
+import { bilibiliLink, bilibiliVideoPlan, orderBilibiliMediaUrls, resolveSiteLink, type SiteReaders } from "./site-link";
 
 const cue = (from: number, to: number, content = "来源字幕") => ({
   from,
@@ -137,5 +137,114 @@ describe("Bilibili source subtitle timeline", () => {
     expect(result.content.duration_seconds).toBeUndefined();
     expect(result.content.transcription_source).toBe("bilibili_subtitles");
     expect(result.content.warnings).toBeUndefined();
+  });
+  it("prioritizes UPOS mirror URLs ahead of PCDN hosts while preserving PCDN as fallback", async () => {
+    expect(
+      orderBilibiliMediaUrls([
+        "https://xy123.mcdn.bilivideo.cn/a.m4s",
+        "https://cn-gd-ct.bilivideo.com/b.m4s",
+        "https://upos-sz-mirrorcos.bilivideo.com/c.m4s",
+      ]),
+    ).toEqual([
+      "https://upos-sz-mirrorcos.bilivideo.com/c.m4s",
+      "https://cn-gd-ct.bilivideo.com/b.m4s",
+      "https://xy123.mcdn.bilivideo.cn/a.m4s",
+    ]);
+    const io = readers([
+      view(),
+      player([]),
+      {
+        code: 0,
+        data: {
+          cid: 2,
+          dash: {
+            audio: [
+              {
+                bandwidth: 64000,
+                baseUrl: "https://xy123.mcdn.bilivideo.cn/audio.m4s",
+                backupUrl: ["https://upos-sz-mirrorcos.bilivideo.com/audio.m4s"],
+              },
+            ],
+          },
+        },
+      },
+    ]);
+    const result = await bilibiliLink(url, signal(), io);
+    expect(result.media?.url).toBe("https://upos-sz-mirrorcos.bilivideo.com/audio.m4s");
+    expect(result.media?.alternatives).toEqual([
+      "https://xy123.mcdn.bilivideo.cn/audio.m4s",
+    ]);
+  });
+  it("builds a Bilibili video plan from playurl with UPOS backup mirrors prioritized over PCDN", async () => {
+    const io: SiteReaders = {
+      page: vi.fn(),
+      resolve: vi.fn(async () => "https://www.bilibili.com/video/BV17x411w7KC?p=2"),
+      json: vi.fn()
+        .mockResolvedValueOnce(view())
+        .mockResolvedValueOnce({
+          code: 0,
+          data: {
+            cid: 2,
+            dash: {
+              video: [
+                {
+                  height: 2160,
+                  codecs: "avc1.640033",
+                  bandwidth: 9000000,
+                  baseUrl: "https://upos-sz-mirrorcos.bilivideo.com/4k.m4s",
+                },
+                {
+                  height: 1080,
+                  codecs: "av01.0.08M.08",
+                  bandwidth: 1500000,
+                  baseUrl: "https://xy99.mcdn.bilivideo.cn/1080-av1.m4s",
+                  backupUrl: ["https://upos-sz-mirrorhw.bilivideo.com/1080-av1.m4s"],
+                },
+                {
+                  height: 1080,
+                  codecs: "avc1.640033",
+                  bandwidth: 1800000,
+                  baseUrl: "https://xy88.mcdn.bilivideo.cn/1080-avc.m4s",
+                  backupUrl: ["https://upos-sz-mirrorcos.bilivideo.com/1080-avc.m4s"],
+                },
+              ],
+              audio: [
+                {
+                  bandwidth: 128000,
+                  baseUrl: "https://xy77.mcdn.bilivideo.cn/audio.m4s",
+                  backupUrl: ["https://upos-sz-estgoss.bilivideo.com/audio.m4s"],
+                },
+              ],
+            },
+          },
+        }),
+    };
+    const plan = await bilibiliVideoPlan("https://bili2233.cn/50uAK4Q", signal(), io);
+    expect(plan.duration).toBe(10);
+    expect(plan.video.url).toBe("https://upos-sz-mirrorcos.bilivideo.com/1080-avc.m4s");
+    expect(plan.video.alternatives).toEqual([
+      "https://upos-sz-mirrorhw.bilivideo.com/1080-av1.m4s",
+      "https://xy88.mcdn.bilivideo.cn/1080-avc.m4s",
+      "https://xy99.mcdn.bilivideo.cn/1080-av1.m4s",
+    ]);
+    expect(plan.audio?.url).toBe("https://upos-sz-estgoss.bilivideo.com/audio.m4s");
+    expect(plan.audio?.alternatives).toEqual([
+      "https://xy77.mcdn.bilivideo.cn/audio.m4s",
+    ]);
+  });
+  it("resolves bili2233.cn short links through the Bilibili adapter", async () => {
+    const io: SiteReaders = {
+      page: vi.fn(async () => ({
+        url: "https://www.bilibili.com/video/BV17x411w7KC?p=2",
+        html: "<html></html>",
+      })),
+      json: vi.fn()
+        .mockResolvedValueOnce(view())
+        .mockResolvedValueOnce(player())
+        .mockResolvedValueOnce({ body: [cue(1, 3, "短链字幕")] }),
+    };
+    const result = await resolveSiteLink("https://bili2233.cn/50uAK4Q", signal(), false, io);
+    expect(result.content.markdown).toContain("短链字幕");
+    expect(io.page).toHaveBeenCalledWith("https://bili2233.cn/50uAK4Q", expect.any(AbortSignal));
   });
 });

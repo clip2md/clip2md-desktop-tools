@@ -5,10 +5,10 @@ import fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { resolveSiteLink, applePodcastsLink } from "./adapters/site-link";
-import { SiteMediaUnavailable, SiteGalleryUnavailable, canonicalDouyinVideoUrl, type SiteResult, } from "./adapters/sites";
+import { resolveSiteLink, applePodcastsLink, bilibiliVideoPlan, isBilibiliShortHost } from "./adapters/site-link";
+import { SiteMediaUnavailable, SiteGalleryUnavailable, canonicalDouyinVideoUrl, localSite, type SiteResult, } from "./adapters/sites";
 import { ArticleAccessRequired, type ExtractedContent } from "./adapters/extract";
-import { readPublicImage, readPublicJson, sourceRequestHeaders } from "./adapters/network";
+import { readPublicImage, readPublicJson, resolvePublicUrl, sourceRequestHeaders } from "./adapters/network";
 import { downloadPublicMedia, MediaCandidateUnavailable, type DownloadedMedia, } from "./adapters/media-download";
 import { extractRenderedSitePage } from "./adapters/rendered-sites";
 import { collectComments, renderComments } from "./comments";
@@ -20,7 +20,7 @@ import { authenticatedPage } from './adapters/authenticated-page';
 import { nowBeijingDateTime } from './date-format';
 import { platformFor, type DesktopSettings, type Feature, } from "./config";
 import { resolveTaobaoProduct } from './adapters/taobao-link';
-import { checkTool, discoverVideo, downloadMediaWithYtDlp, downloadYouTubeMedia, runTool } from "./tools";
+import { checkTool, discoverVideo, downloadMediaWithYtDlp, downloadYouTubeMedia, runTool, type VideoPlan } from "./tools";
 import type { ResolverProxy } from "./adapters/resolver-proxy";
 import type { TaskContext, LocalProperties } from "./companion-protocol";
 export interface CollectionResult {
@@ -56,8 +56,10 @@ async function downloadMediaCandidates(
     options: {
         maxBytes: number;
         timeoutMs: number;
+        proxy?: string;
         decryptKeys?: Array<string | undefined>;
     },
+    progress?: (bytes: number, total?: number) => void,
 ): Promise<DownloadedMedia> {
     let last: unknown;
     const unique = uniqueMediaCandidates(urls, options.decryptKeys);
@@ -69,7 +71,7 @@ async function downloadMediaCandidates(
                 signal,
                 referer,
                 directory,
-                undefined,
+                progress,
                 {
                     ...downloadOptions,
                     ...(decryptKey ? { decryptKey } : {}),
@@ -513,7 +515,13 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
         }
         else if (feature === "video" && platform !== "xiaoyuzhou") {
             directory = await store.cache(context);
-            const sourceUrl = platform === "douyin" ? (canonicalDouyinVideoUrl(context.sourceUrl) || context.sourceUrl) : context.sourceUrl;
+            let sourceUrl = platform === "douyin" ? (canonicalDouyinVideoUrl(context.sourceUrl) || context.sourceUrl) : context.sourceUrl;
+            if (platform === "bilibili" && isBilibiliShortHost(new URL(sourceUrl).hostname)) {
+                const resolved = await resolvePublicUrl(sourceUrl, signal);
+                if (localSite(resolved) !== "bilibili")
+                    throw new Error("站点分享链接跳转到其他来源，未提取视频");
+                sourceUrl = resolved;
+            }
             if (platform === "douyin") {
                 try {
                     const snapshot = await sourcePage(sessions, sourceUrl, signal);
@@ -542,19 +550,37 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                 )
                 : undefined;
             const authorized = await sessions.authorizedCookies(sessions.targetFor(context.sourceUrl));
-            let plan = mediaProxy
-                ? await discoverVideo(sourceUrl, settings, directory, signal, authorized, mediaProxy)
-                : await discoverVideo(sourceUrl, settings, directory, signal, authorized);
+            const isRecoverableBilibiliMediaError = (error: unknown): boolean => {
+                if (signal.aborted) return false;
+                if (error instanceof MediaCandidateUnavailable) return true;
+                const message = error instanceof Error ? error.message : "";
+                return /HTTP (?:403|404|410|429|5\d\d)\b|连接中断|连接超时|原站没有可用的媒体地址/.test(message);
+            };
+            let bilibiliFallbackUsed = false;
+            let plan: VideoPlan;
+            try {
+                plan = mediaProxy
+                    ? await discoverVideo(sourceUrl, settings, directory, signal, authorized, mediaProxy)
+                    : await discoverVideo(sourceUrl, settings, directory, signal, authorized);
+            } catch (error) {
+                if (platform !== "bilibili" || signal.aborted || !isRecoverableBilibiliMediaError(error))
+                    throw error;
+                bilibiliFallbackUsed = true;
+                progress("正在改用B站备用媒体接口");
+                plan = await bilibiliVideoPlan(sourceUrl, signal);
+            }
             let budget = settings.maxBytes;
             const deadline = Date.now() + settings.timeoutMinutes * 60000;
             let refreshed = false;
             let douyinRefreshed = false;
             const acquire = async (track: typeof plan.video, index: number) => {
-                if (track.expectedBytes && track.expectedBytes > budget)
+                if (track.expectedBytes && !track.alternatives?.length && track.expectedBytes > budget)
                     throw new Error("视频超过本地下载上限");
                 const options = { maxBytes: budget, timeoutMs: Math.max(1, deadline - Date.now()), ...(mediaProxy ? { proxy: mediaProxy.url } : {}) };
+                const candidates = [track.url, ...(track.alternatives || [])];
+                const onProgress = (bytes: number) => progress(`下载媒体 ${(bytes / 1024 / 1024).toFixed(1)} MiB`);
                 try {
-                    return await downloadPublicMedia(track.url, signal, context.sourceUrl, path.join(directory, String(index)), (bytes) => progress(`下载媒体 ${(bytes / 1024 / 1024).toFixed(1)} MiB`), options);
+                    return await downloadMediaCandidates(candidates, signal, context.sourceUrl, path.join(directory, String(index)), options, onProgress);
                 } catch (error) {
                     if (platform === "douyin" && index === 0 && !douyinRefreshed && isExpiredMediaError(error)) {
                         douyinRefreshed = true;
@@ -601,7 +627,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                             : await discoverVideo(sourceUrl, settings, directory, signal, refreshedCookies);
                         const next = index === 0 ? plan.video : plan.audio;
                         if (!next) throw error;
-                        return await downloadPublicMedia(next.url, signal, context.sourceUrl, path.join(directory, String(index)), (bytes) => progress(`下载媒体 ${(bytes / 1024 / 1024).toFixed(1)} MiB`), options);
+                        return await downloadMediaCandidates([next.url, ...(next.alternatives || [])], signal, context.sourceUrl, path.join(directory, String(index)), options, onProgress);
                     } catch (retryError) {
                         if (index !== 0 || !mediaProxy) throw retryError;
                         progress("原站拒绝直接媒体请求，改用 YouTube 本地工具下载");
@@ -611,10 +637,25 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     }
                 }
             };
-            const video = await acquire(plan.video, 0);
-            budget -= video.bytes;
-            const audio = plan.audio ? await acquire(plan.audio, 1) : undefined;
-            if (audio) budget -= audio.bytes;
+            let video: DownloadedMedia;
+            let audio: DownloadedMedia | undefined;
+            try {
+                video = await acquire(plan.video, 0);
+                budget -= video.bytes;
+                audio = plan.audio ? await acquire(plan.audio, 1) : undefined;
+                if (audio) budget -= audio.bytes;
+            } catch (error) {
+                if (platform !== "bilibili" || bilibiliFallbackUsed || !isRecoverableBilibiliMediaError(error))
+                    throw error;
+                bilibiliFallbackUsed = true;
+                progress("B站主节点拒绝媒体请求，正在切换备用镜像");
+                plan = await bilibiliVideoPlan(sourceUrl, signal);
+                budget = settings.maxBytes;
+                video = await acquire(plan.video, 2);
+                budget -= video.bytes;
+                audio = plan.audio ? await acquire(plan.audio, 3) : undefined;
+                if (audio) budget -= audio.bytes;
+            }
             let output = video;
             if (audio) {
                 progress("正在合并本地音视频");
@@ -707,7 +748,13 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                         for (const [index, source] of sources.entries()) {
                             const part = path.join(checkpoint, String(index));
                             await fs.mkdir(part, { recursive: true, mode: 0o700 });
-                            const media = await downloadPublicMedia(source.url, signal, context.sourceUrl, part, undefined, { maxBytes: remaining, timeoutMs: settings.timeoutMinutes * 60000 });
+                            const media = await downloadMediaCandidates(
+                                [source.url, ...(source.alternatives || [])],
+                                signal,
+                                context.sourceUrl,
+                                part,
+                                { maxBytes: remaining, timeoutMs: settings.timeoutMinutes * 60000 },
+                            );
                             remaining -= media.bytes;
                             const embedded = path.join(part, "embedded.srt");
                             let text = "";

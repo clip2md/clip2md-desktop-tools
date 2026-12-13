@@ -20,6 +20,7 @@ import { readWechatArticle, isWechatArticle } from "./wechat-link";
 import { readDouyinPage } from "./douyin-link";
 import { rememberResolvedDouyinVideo } from "./douyin-source";
 import { bilibiliSubtitleMarkdown } from "./bilibili-subtitles";
+import type { VideoPlan } from "../tools";
 
 export interface SiteReaders {
   page(
@@ -35,6 +36,36 @@ const readers: SiteReaders = {
   json: readPublicJson,
   resolve: resolvePublicUrl,
 };
+export function isBilibiliShortHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "b23.tv" || host === "bili2233.cn";
+}
+/** Rank official UPOS mirror CDNs first and flaky PCDN hosts last without discarding any URL. */
+export function bilibiliMediaPriority(value: string): number {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    if (/(?:^|\.)(?:mcdn\.bilivideo\.cn|szbdyd\.com)$/.test(host)) return 2;
+    if (/^upos-[a-z0-9-]+\.(?:bilivideo\.com|akamaized\.net)$/.test(host))
+      return 0;
+    return 1;
+  } catch {
+    return 1;
+  }
+}
+export function orderBilibiliMediaUrls(values: unknown[]): string[] {
+  const valid = values.filter(
+    (value): value is string =>
+      typeof value === "string" && value.trim().length > 0,
+  );
+  return valid
+    .map((value, index) => ({
+      value,
+      index,
+      rank: bilibiliMediaPriority(value),
+    }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map((item) => item.value);
+}
 class BilibiliApiUnavailable extends Error {
   constructor(readonly code?: number) {
     super("B站接口未提供公开数据，可能需要登录、权限或稍后重试");
@@ -228,7 +259,7 @@ export async function bilibiliLink(
           ? (row.backupUrl ?? row.backup_url)
           : []),
       ]);
-      const audioMedia = sourceMedia(addresses, url);
+      const audioMedia = sourceMedia(orderBilibiliMediaUrls(addresses), url);
       if (audioMedia)
         return {
           ...audioMedia,
@@ -256,10 +287,10 @@ export async function bilibiliLink(
             )
               throw new Error("B站媒体分段大小无效");
             const source = sourceMedia(
-              [
+              orderBilibiliMediaUrls([
                 row.url,
                 ...(Array.isArray(row.backup_url) ? row.backup_url : []),
-              ],
+              ]),
               url,
             );
             if (!source) throw new Error("B站媒体缺少完整分段地址");
@@ -299,7 +330,7 @@ export async function bilibiliLink(
             ? play.durl[0].backup_url
             : []),
         );
-      const media = sourceMedia(addresses, url);
+      const media = sourceMedia(orderBilibiliMediaUrls(addresses), url);
       return media
         ? {
             ...media,
@@ -333,6 +364,193 @@ export async function bilibiliLink(
     if (!media)
       throw new Error("B站无公开字幕或可下载音轨，暂不支持此视频的本地解析");
     return { content, media };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof Error && /HTTP 412/.test(error.message))
+      throw new Error(
+        "B站原站访问受限（HTTP 412），请稍后重试；无需重新绑定账号",
+      );
+    throw error;
+  }
+}
+
+/** Resolve Bilibili DASH/durl video and audio tracks with backup CDN mirrors via playurl. */
+export async function bilibiliVideoPlan(
+  url: string,
+  signal: AbortSignal,
+  io = readers,
+): Promise<VideoPlan> {
+  let targetUrl = url;
+  if (isBilibiliShortHost(new URL(targetUrl).hostname) && io.resolve) {
+    targetUrl = await io.resolve(targetUrl, signal);
+    if (localSite(targetUrl) !== "bilibili")
+      throw new Error("站点分享链接跳转到其他来源，未提取视频");
+  }
+  const source = new URL(targetUrl),
+    match = source.pathname.match(
+      /^\/video\/(BV[A-Za-z0-9]{10}|av\d+)(?:\/|$)/,
+    );
+  if (!match)
+    throw new Error("请提供B站具体视频链接，暂不支持合集、番剧或直播");
+  const id = match[1],
+    query = id.startsWith("BV")
+      ? `bvid=${encodeURIComponent(id)}`
+      : `aid=${id.slice(2)}`;
+  const page = Number(source.searchParams.get("p") || 1);
+  if (!Number.isSafeInteger(page) || page < 1)
+    throw new Error("B站分P参数无效");
+  const json = async (target: string) => {
+    signal.throwIfAborted();
+    const result = await io.json(target, signal, "https://www.bilibili.com/");
+    signal.throwIfAborted();
+    return result;
+  };
+  try {
+    const view = apiData(
+      await json(`https://api.bilibili.com/x/web-interface/view?${query}`),
+    );
+    if (
+      id.startsWith("BV") ? view.bvid !== id : String(view.aid) !== id.slice(2)
+    )
+      throw new Error("B站返回的视频身份与原链接不一致");
+    if (view.rights?.pay === 1 || view.rights?.pay === true)
+      throw new Error("B站视频明确为付费内容，不提取试看内容");
+    const segment = Array.isArray(view.pages)
+      ? view.pages.find((row: any) => row.page === page)
+      : undefined;
+    const cid = segment?.cid ?? (page === 1 ? view.cid : undefined);
+    if (!Number.isSafeInteger(cid) || cid <= 0)
+      throw new Error("未取得B站指定分P");
+    const duration =
+      typeof segment?.duration === "number" &&
+      Number.isFinite(segment.duration) &&
+      segment.duration > 0
+        ? segment.duration
+        : typeof view.duration === "number" &&
+            Number.isFinite(view.duration) &&
+            view.duration > 0
+          ? view.duration
+          : undefined;
+    const codecRank = (codecs: unknown): number => {
+      const value = typeof codecs === "string" ? codecs.toLowerCase() : "";
+      if (value.startsWith("avc")) return 0;
+      if (value.startsWith("hev") || value.startsWith("hvc")) return 1;
+      return 2;
+    };
+    const httpsCandidates = (rawUrls: unknown[]): string[] => [
+      ...new Set(
+        orderBilibiliMediaUrls(rawUrls)
+          .map((item) => publicUrl(item, targetUrl))
+          .filter((item): item is string => {
+            if (!item) return false;
+            try {
+              return new URL(item).protocol === "https:";
+            } catch {
+              return false;
+            }
+          }),
+      ),
+    ].slice(0, 8);
+    const selectPlan = (play: any): VideoPlan | undefined => {
+      if (play.cid !== undefined && play.cid !== cid)
+        throw new Error("B站媒体分P身份不一致");
+      if (play.is_preview || play.is_drm)
+        throw new Error("B站返回试看或受保护媒体，不作为完整视频输入");
+      const videos = Array.isArray(play.dash?.video)
+        ? [...play.dash.video]
+            .filter(
+              (row: any) =>
+                row &&
+                typeof row === "object" &&
+                typeof row.height === "number" &&
+                Number.isFinite(row.height) &&
+                row.height > 0 &&
+                row.height <= 1080,
+            )
+            .sort(
+              (a: any, b: any) =>
+                (b.height || 0) - (a.height || 0) ||
+                codecRank(a.codecs) - codecRank(b.codecs) ||
+                (b.bandwidth || 0) - (a.bandwidth || 0),
+            )
+        : [];
+      const audios = Array.isArray(play.dash?.audio)
+        ? [...play.dash.audio]
+            .filter((row: any) => row && typeof row === "object")
+            .sort((a: any, b: any) => (b.bandwidth || 0) - (a.bandwidth || 0))
+        : [];
+      const videoUrls = httpsCandidates(
+        videos.flatMap((row: any) => [
+          row.baseUrl || row.base_url,
+          ...(Array.isArray(row.backupUrl ?? row.backup_url)
+            ? (row.backupUrl ?? row.backup_url)
+            : []),
+        ]),
+      );
+      const audioUrls = httpsCandidates(
+        audios.flatMap((row: any) => [
+          row.baseUrl || row.base_url,
+          ...(Array.isArray(row.backupUrl ?? row.backup_url)
+            ? (row.backupUrl ?? row.backup_url)
+            : []),
+        ]),
+      );
+      if (videoUrls.length && audioUrls.length)
+        return {
+          video: {
+            url: videoUrls[0],
+            ...(videoUrls.length > 1 ? { alternatives: videoUrls.slice(1) } : {}),
+            extension: "mp4",
+          },
+          audio: {
+            url: audioUrls[0],
+            ...(audioUrls.length > 1 ? { alternatives: audioUrls.slice(1) } : {}),
+            extension: "m4a",
+          },
+          ...(duration ? { duration } : {}),
+        };
+      if (Array.isArray(play.durl) && play.durl.length === 1) {
+        const durlUrls = httpsCandidates([
+          play.durl[0]?.url,
+          ...(Array.isArray(play.durl[0]?.backup_url)
+            ? play.durl[0].backup_url
+            : []),
+        ]);
+        if (durlUrls.length)
+          return {
+            video: {
+              url: durlUrls[0],
+              ...(durlUrls.length > 1 ? { alternatives: durlUrls.slice(1) } : {}),
+              extension: "mp4",
+            },
+            ...(duration ? { duration } : {}),
+          };
+      }
+      return undefined;
+    };
+    let plan: VideoPlan | undefined;
+    try {
+      plan = selectPlan(
+        apiData(
+          await json(
+            `https://api.bilibili.com/x/player/playurl?${query}&cid=${cid}&fnval=16&qn=80`,
+          ),
+        ),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!optionalBilibiliFailure(error)) throw error;
+    }
+    if (!plan)
+      plan = selectPlan(
+        apiData(
+          await json(
+            `https://api.bilibili.com/x/player/playurl?${query}&cid=${cid}&fnval=0&qn=80`,
+          ),
+        ),
+      );
+    if (!plan) throw new Error("B站未提供可下载的完整视频流");
+    return plan;
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof Error && /HTTP 412/.test(error.message))
@@ -432,7 +650,7 @@ export async function resolveSiteLink(
     signal.throwIfAborted();
     if (content) return { content };
   }
-  if (localSite(url) === "bilibili" && new URL(url).hostname !== "b23.tv")
+  if (localSite(url) === "bilibili" && !isBilibiliShortHost(new URL(url).hostname))
     return /^\/opus\/[A-Za-z0-9]+(?:\/|$)/.test(new URL(url).pathname)
       ? bilibiliOpusLink(url, signal, io, includeMetrics)
       : bilibiliLink(url, signal, io, includeMetrics);

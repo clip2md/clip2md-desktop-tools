@@ -237,8 +237,8 @@ export async function downloadPublicMedia(
           status === 410 ||
           (status >= 500 && status <= 599 && status !== 511)
         )
-          throw new MediaCandidateUnavailable(message);
-        throw new Error(message);
+          throw Object.assign(new MediaCandidateUnavailable(message), { status });
+        throw Object.assign(new Error(message), { status });
       }
       break;
     }

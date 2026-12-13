@@ -344,3 +344,34 @@ it('rejects an octet-stream login page and mismatched original attachment size a
   await expect(downloadPublicMedia('https://files.zsxq.com/document',new AbortController().signal,'https://wx.zsxq.com/topic/123',dir,undefined,{fileName:'document.pdf',expectedBytes:100})).rejects.toThrow('完整长度');
   expect(await fs.readdir(dir)).toEqual([]);
 });
+it("attaches numeric HTTP status on non-200 media errors and sends Bilibili headers for bilivideo.cn", async () => {
+  const dir = await directory();
+  sources([
+    { status: 403, headers: { "content-type": "text/html" }, chunks: [] },
+    { status: 503, headers: { "content-type": "text/plain; charset=UTF-8" }, chunks: [] },
+  ]);
+  await expect(
+    downloadPublicMedia(
+      "https://xy1.mcdn.bilivideo.cn/video.m4s",
+      new AbortController().signal,
+      "https://www.bilibili.com/video/BV1Layaz2EiC/",
+      dir,
+    ),
+  ).rejects.toMatchObject({ status: 403 });
+  expect(get.mock.calls[0][1].headers).toMatchObject({
+    Referer: "https://www.bilibili.com/",
+  });
+  let secondError: unknown;
+  try {
+    await downloadPublicMedia(
+      "https://xy1.mcdn.bilivideo.cn/video.m4s",
+      new AbortController().signal,
+      "https://www.bilibili.com/video/BV1Layaz2EiC/",
+      dir,
+    );
+  } catch (error) {
+    secondError = error;
+  }
+  expect(secondError).toBeInstanceOf(MediaCandidateUnavailable);
+  expect((secondError as { status?: number }).status).toBe(503);
+});

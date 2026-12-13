@@ -3,12 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-const mocks=vi.hoisted(()=>({page:vi.fn(),publicSource:vi.fn(),image:vi.fn(),media:vi.fn(),discover:vi.fn(),runTool:vi.fn(),checkTool:vi.fn(),ytDlpMedia:vi.fn()}));
+const mocks=vi.hoisted(()=>({page:vi.fn(),publicSource:vi.fn(),bilibiliPlan:vi.fn(),resolveUrl:vi.fn(),image:vi.fn(),media:vi.fn(),discover:vi.fn(),runTool:vi.fn(),checkTool:vi.fn(),ytDlpMedia:vi.fn(),transcribe:vi.fn()}));
 vi.mock('./page-source',()=>({sourcePage:mocks.page}));
-vi.mock('./adapters/site-link',()=>({resolveSiteLink:mocks.publicSource}));
-vi.mock('./adapters/network',()=>({readPublicImage:mocks.image,readPublicJson:vi.fn(),readWebPageResult:vi.fn(),sourceRequestHeaders:vi.fn(async()=>({'User-Agent':'test'}))}));
+vi.mock('./adapters/site-link',()=>({resolveSiteLink:mocks.publicSource,bilibiliVideoPlan:mocks.bilibiliPlan,isBilibiliShortHost:(host:string)=>(host.toLowerCase()==='b23.tv'||host.toLowerCase()==='bili2233.cn')}));
+vi.mock('./adapters/network',()=>({readPublicImage:mocks.image,readPublicJson:vi.fn(),readWebPageResult:vi.fn(),resolvePublicUrl:mocks.resolveUrl,sourceRequestHeaders:vi.fn(async()=>({'User-Agent':'test'}))}));
 vi.mock('./adapters/media-download',()=>({downloadPublicMedia:mocks.media,MediaCandidateUnavailable:class MediaCandidateUnavailable extends Error {}}));
 vi.mock('./tools',()=>({discoverVideo:mocks.discover,checkTool:mocks.checkTool,runTool:mocks.runTool,downloadMediaWithYtDlp:mocks.ytDlpMedia,downloadYouTubeMedia:vi.fn()}));
+vi.mock('./transcription',()=>({transcribe:mocks.transcribe}));
 vi.mock('./adapters/resolver-proxy',()=>({createResolverProxy:vi.fn(async()=>({url:'http://127.0.0.1:1',counts:()=>({connections:0,accepted:0,denied:0,bytes:0}),close:vi.fn(async()=>{})}))}));
 import { collect, resolveSource, saveArticle, isHlsMediaUrl, uniqueMediaCandidates } from './collector';
 import { normalizeSettings } from './config';
@@ -18,12 +19,12 @@ import type { MaterialStore } from './storage';
 const context:TaskContext={taskId:42,bindingScope:'a'.repeat(64),sourceUrl:'https://example.com/private',contentVersion:'1',notePath:'收藏/文章.md',daily:false};
 let temporary='';
 beforeEach(async()=>{
-    vi.clearAllMocks();mocks.publicSource.mockReset();mocks.discover.mockReset();mocks.media.mockReset();mocks.runTool.mockReset();mocks.ytDlpMedia.mockReset();temporary=await fs.mkdtemp(path.join(os.tmpdir(),'clip2md-page-test-'));
+    vi.clearAllMocks();mocks.publicSource.mockReset();mocks.bilibiliPlan.mockReset();mocks.resolveUrl.mockReset();mocks.discover.mockReset();mocks.media.mockReset();mocks.runTool.mockReset();mocks.ytDlpMedia.mockReset();mocks.transcribe.mockReset();temporary=await fs.mkdtemp(path.join(os.tmpdir(),'clip2md-page-test-'));
     mocks.publicSource.mockResolvedValue({content:{title:'来源',markdown:''}});
     mocks.page.mockResolvedValue({url:context.sourceUrl,html:'<title>私有正文</title><main><p>这是登录后显示的正文内容。</p></main>',videos:[]});
 });
 afterEach(async()=>{await fs.rm(temporary,{recursive:true,force:true});});
-function store(){return {text:vi.fn(async()=> '资料/正文.md'),cache:vi.fn(async()=>temporary),media:vi.fn(async()=> '资料/图片.png')} as unknown as MaterialStore;}
+function store(){return {text:vi.fn(async()=> '资料/正文.md'),cache:vi.fn(async()=>temporary),checkpoint:vi.fn(async()=>temporary),media:vi.fn(async()=> '资料/图片.png')} as unknown as MaterialStore;}
 describe('local authenticated capture',()=>{
     it('keeps a valid decrypt key when duplicate media URLs are returned',()=>{
         expect(uniqueMediaCandidates(
@@ -218,6 +219,77 @@ describe('local authenticated capture',()=>{
         expect(material.media).toHaveBeenCalledWith(x,'video',expect.objectContaining({extension:'mp4'}),expect.any(AbortSignal));
         expect(result.assets).toHaveLength(1);
         expect(mocks.media).toHaveBeenCalledWith(mediaUrl,expect.any(AbortSignal),x.sourceUrl,expect.any(String),expect.any(Function),expect.any(Object));
+    });
+    it('falls back to Bilibili playurl backup mirrors when yt-dlp video CDN URLs return 403 or 503',async()=>{
+        const bili={...context,sourceUrl:'https://www.bilibili.com/video/BV1Layaz2EiC/'};
+        const merged=path.join(temporary,'complete.mkv');
+        mocks.discover.mockResolvedValue({
+            video:{url:'https://xy1.mcdn.bilivideo.cn/v.m4s',alternatives:['https://xy2.mcdn.bilivideo.cn/v.m4s'],extension:'mp4'},
+            audio:{url:'https://xy1.mcdn.bilivideo.cn/a.m4s',extension:'m4a'},
+            duration:10,
+        });
+        mocks.bilibiliPlan.mockResolvedValue({
+            video:{url:'https://upos-sz-mirrorcos.bilivideo.com/v.m4s',extension:'mp4'},
+            audio:{url:'https://upos-sz-estgoss.bilivideo.com/a.m4s',extension:'m4a'},
+            duration:10,
+        });
+        mocks.media
+            .mockRejectedValueOnce(new Error('原站媒体返回 HTTP 503（text/plain; charset=UTF-8），未取得完整媒体'))
+            .mockRejectedValueOnce(new Error('原站媒体返回 HTTP 403（text/html），未取得完整媒体'))
+            .mockResolvedValueOnce({path:'/fixture/v.mp4',extension:'mp4',bytes:100,sha256:'v'})
+            .mockResolvedValueOnce({path:'/fixture/a.m4a',extension:'m4a',bytes:50,sha256:'a'});
+        mocks.runTool.mockImplementation(async (_exe:string,args:string[])=>{
+            if(args.includes(merged))await fs.writeFile(merged,'merged mkv bytes');
+            return 'progress=end\nout_time_us=10000000';
+        });
+        const material=store();
+        const result=await collect(bili,'video',normalizeSettings({ffmpeg:'/usr/bin/ffmpeg'}),{targetFor:()=> 'bilibili',authorizedCookies:vi.fn(async()=>[])} as never,material,new AbortController().signal,()=>{});
+        expect(mocks.bilibiliPlan).toHaveBeenCalledWith(bili.sourceUrl,expect.any(AbortSignal));
+        expect(mocks.media.mock.calls.map(c=>c[0])).toEqual([
+            'https://xy1.mcdn.bilivideo.cn/v.m4s',
+            'https://xy2.mcdn.bilivideo.cn/v.m4s',
+            'https://upos-sz-mirrorcos.bilivideo.com/v.m4s',
+            'https://upos-sz-estgoss.bilivideo.com/a.m4s',
+        ]);
+        expect(result.assets).toHaveLength(1);
+    });
+    it('canonicalizes bili2233.cn short links before Bilibili video discovery',async()=>{
+        const shortBili={...context,sourceUrl:'https://bili2233.cn/50uAK4Q'};
+        mocks.resolveUrl.mockResolvedValue('https://www.bilibili.com/video/BV1vfyczoE7U/');
+        mocks.discover.mockResolvedValue({
+            video:{url:'https://upos-sz-mirrorcos.bilivideo.com/v.mp4',extension:'mp4'},
+            duration:5,
+        });
+        mocks.media.mockResolvedValue({path:'/fixture/v.mp4',extension:'mp4',bytes:100,sha256:'v'});
+        mocks.runTool.mockResolvedValue('progress=end\nout_time_us=5000000');
+        const material=store();
+        const result=await collect(shortBili,'video',normalizeSettings({ffmpeg:'/usr/bin/ffmpeg'}),{targetFor:()=> 'bilibili',authorizedCookies:vi.fn(async()=>[])} as never,material,new AbortController().signal,()=>{});
+        expect(mocks.discover).toHaveBeenCalledWith('https://www.bilibili.com/video/BV1vfyczoE7U/',expect.anything(),expect.any(String),expect.any(AbortSignal),expect.anything());
+        expect(result.assets).toHaveLength(1);
+    });
+    it('tries alternative audio CDN URLs during Bilibili subtitle fallback when primary returns 403',async()=>{
+        const bili={...context,sourceUrl:'https://www.bilibili.com/video/BV1HqCFzFEwW/'};
+        mocks.publicSource.mockResolvedValue({
+            content:{title:'测试视频',markdown:'',duration_seconds:10},
+            media:{
+                url:'https://xy1.mcdn.bilivideo.cn/audio.m4s',
+                referer:bili.sourceUrl,
+                alternatives:['https://upos-sz-estgoss.bilivideo.com/audio.m4s'],
+                expectedDurationSeconds:10,
+            },
+        });
+        mocks.media
+            .mockRejectedValueOnce(new Error('原站媒体返回 HTTP 403（text/html），未取得完整媒体'))
+            .mockResolvedValueOnce({path:'/fixture/audio.mp4',extension:'mp4',bytes:80,sha256:'a'});
+        mocks.runTool.mockRejectedValueOnce(new Error('no embedded subtitles'));
+        mocks.transcribe.mockResolvedValue('[00:00:01] 本地转写内容');
+        const material=store();
+        const result=await collect(bili,'subtitles',normalizeSettings({ffmpeg:'/usr/bin/ffmpeg'}),{} as never,material,new AbortController().signal,()=>{});
+        expect(mocks.media.mock.calls.map(c=>c[0])).toEqual([
+            'https://xy1.mcdn.bilivideo.cn/audio.m4s',
+            'https://upos-sz-estgoss.bilivideo.com/audio.m4s',
+        ]);
+        expect(result.body).toContain('本地转写内容');
     });
 });
 

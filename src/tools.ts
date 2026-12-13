@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { DesktopSettings } from "./config";
 import type { SiteCookie } from "./auth";
 import { createResolverProxy, type ResolverProxy } from "./adapters/resolver-proxy";
+import { bilibiliMediaPriority } from "./adapters/site-link";
 export async function executablePath(value: string): Promise<string> {
   if (
     !value ||
@@ -340,6 +341,7 @@ export function netscapeCookies(cookies: SiteCookie[]): string {
 }
 export interface MediaTrack {
   url: string;
+  alternatives?: string[];
   extension: string;
   expectedBytes?: number;
 }
@@ -429,9 +431,82 @@ export function parseVideoPlan(raw: string, source: string): VideoPlan {
   );
   if ((!fallbackVideo.acodec || fallbackVideo.acodec === "none") && !audio && fallbackVideo === video)
     throw new Error("媒体描述缺少可核验音轨");
+  const allFormats: Array<any> = Array.isArray(info.formats) ? info.formats : [];
+  const trySafe = (row: any): MediaTrack | undefined => {
+    try {
+      return safe(row);
+    } catch {
+      return undefined;
+    }
+  };
+  const withAlternatives = (
+    primaryRow: any,
+    predicate: (row: any) => boolean,
+    compare: (left: any, right: any) => number,
+  ): MediaTrack => {
+    const primaryTrack = safe(primaryRow);
+    const extras = allFormats
+      .filter((row) => row && typeof row === "object" && predicate(row))
+      .map((row) => ({ row, track: trySafe(row) }))
+      .filter((item): item is { row: any; track: MediaTrack } => !!item.track);
+    if (!extras.length) return primaryTrack;
+    const primaryRank = bilibiliMediaPriority(primaryTrack.url);
+    const sortedExtras = extras.sort(
+      (a, b) =>
+        bilibiliMediaPriority(a.track.url) - bilibiliMediaPriority(b.track.url) ||
+        compare(a.row, b.row),
+    );
+    // When the requested track points to a flaky PCDN host (rank 2), promote the
+    // highest-ranked non-PCDN mirror of the same track class ahead of it.
+    const promoted =
+      primaryRank === 2
+        ? sortedExtras.find((item) => bilibiliMediaPriority(item.track.url) < 2)
+        : undefined;
+    const head = promoted ? promoted.track : primaryTrack;
+    const candidateUrls = [
+      ...new Set([
+        head.url,
+        ...sortedExtras.map((item) => item.track.url),
+        primaryTrack.url,
+      ]),
+    ].slice(0, 8);
+    const alternatives = candidateUrls.slice(1);
+    return {
+      ...head,
+      ...(alternatives.length ? { alternatives } : {}),
+    };
+  };
+  const primaryHasAudio =
+    fallbackVideo.acodec && fallbackVideo.acodec !== "none";
+  const videoTrack = withAlternatives(
+    fallbackVideo,
+    (row) =>
+      !!row.vcodec &&
+      row.vcodec !== "none" &&
+      Number.isFinite(row.height) &&
+      row.height > 0 &&
+      row.height <= 1080 &&
+      (audio
+        ? !row.acodec || row.acodec === "none"
+        : primaryHasAudio
+          ? !!row.acodec && row.acodec !== "none"
+          : true),
+    (left, right) =>
+      (Number(right.height) || 0) - (Number(left.height) || 0) ||
+      (Number(right.tbr ?? right.vbr) || 0) - (Number(left.tbr ?? left.vbr) || 0),
+  );
+  const audioTrack = audio
+    ? withAlternatives(
+        audio,
+        (row) => row.vcodec === "none" && !!row.acodec && row.acodec !== "none",
+        (left, right) =>
+          (Number(right.abr ?? right.tbr) || 0) -
+          (Number(left.abr ?? left.tbr) || 0),
+      )
+    : undefined;
   return {
-    video: safe(fallbackVideo),
-    audio: audio ? safe(audio) : undefined,
+    video: videoTrack,
+    audio: audioTrack,
     duration:
       Number.isFinite(info.duration) && info.duration > 0
         ? info.duration

@@ -7,7 +7,7 @@ describe('platforms and domain-scoped authorization', () => {
         ['https://www.douban.com/note/1','douban'], ['https://weibo.cn/123/abc','weibo'],
         ['https://youtu.be/abc','youtube'], ['https://x.com/user/status/1','twitter'],
         ['https://www.kuaishou.com/short-video/1','kuaishou'], ['https://www.toutiao.com/article/1','toutiao'],
-        ['https://mp.weixin.qq.com/s/abc','wechat'],['https://b23.tv/test','bilibili'],
+        ['https://mp.weixin.qq.com/s/abc','wechat'],['https://b23.tv/test','bilibili'],['https://bili2233.cn/50uAK4Q','bilibili'],
         ['https://weixin.qq.com/sph/AEnuRCNZHg','wechat-channel'],['https://channels.weixin.qq.com/finder-preview/pages/sph?id=AEnuRCNZHg','wechat-channel'],
         ['https://v.douyin.com/abc','douyin'],['https://xhslink.cn/abc','xiaohongshu'],
         ['https://www.lizhi.fm/123/1','lizhi'], ['https://podcasts.apple.com/us/podcast/test/id123?i=456','applepodcasts'],
@@ -58,6 +58,7 @@ describe('platforms and domain-scoped authorization', () => {
         expect(loginOrigin('kuaishou')).toBe('https://passport.kuaishou.com/pc/account/login');
         expect(loginDomains('kuaishou')).toContain('passport.kuaishou.com');
         expect(loginDomains('applepodcasts')).toContain('apple.com');
+        expect(loginDomains('bilibili')).toContain('bili2233.cn');
     });
     it('normalizes websites to domains and picks the most specific configured domain',()=>{
         expect(normalizeWebDomain('https://Example.com/article?id=1')).toBe('example.com');

@@ -38,7 +38,9 @@ export function publicSourceHeaders(
   const bilibili =
     belongs("bilibili.com") ||
     belongs("bilivideo.com") ||
+    belongs("bilivideo.cn") ||
     host === "b23.tv" ||
+    host === "bili2233.cn" ||
     sourceHost === "bilibili.com" ||
     sourceHost.endsWith(".bilibili.com");
   const youtube =

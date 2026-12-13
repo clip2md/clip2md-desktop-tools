@@ -101,7 +101,7 @@ export function localSite(value: string): LocalSite | undefined {
     return "xiaohongshu";
   if (belongs("douyin.com") || belongs("iesdouyin.com")) return "douyin";
   if (belongs("xiaoyuzhoufm.com")) return "xiaoyuzhou";
-  if (belongs("bilibili.com") || host === "b23.tv") return "bilibili";
+  if (belongs("bilibili.com") || host === "b23.tv" || host === "bili2233.cn") return "bilibili";
   if (belongs("feishu.cn") || belongs("larksuite.com")) return "feishu";
 }
 /** Extract a Douyin work identity from canonical, share, or modal URLs. */

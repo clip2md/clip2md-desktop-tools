@@ -71,7 +71,7 @@ export function platformFor(value: string): PlatformName {
         ['lizhi.fm', 'lizhi'], ['podcasts.apple.com', 'applepodcasts'], ['itunes.apple.com', 'applepodcasts'],
         ['zsxq.com','zsxq'],
     ] as const) if (match(domain)) return platform;
-    if (match("bilibili.com") || match("b23.tv"))
+    if (match("bilibili.com") || match("b23.tv") || match("bili2233.cn"))
         return "bilibili";
     if (match("douyin.com") || match("iesdouyin.com"))
         return "douyin";
@@ -115,7 +115,7 @@ export const LOGIN_ORIGINS = {
 export type LoginPlatform = keyof typeof LOGIN_ORIGINS | `web:${string}`;
 export const LOGIN_DOMAINS: Record<keyof typeof LOGIN_ORIGINS, string[]> = {
     csdn: ['csdn.net'], zhihu: ['zhihu.com'], douban: ['douban.com'],
-    bilibili: ['bilibili.com', 'b23.tv'], douyin: ['douyin.com', 'iesdouyin.com'],
+    bilibili: ['bilibili.com', 'b23.tv', 'bili2233.cn'], douyin: ['douyin.com', 'iesdouyin.com'],
     xiaohongshu: ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'],
     wechat: ['mp.weixin.qq.com', 'open.weixin.qq.com', 'weixin.qq.com'],
     'wechat-channel': [

@@ -136,6 +136,7 @@ export async function createResolverProxy(
           "iesdouyin.com",
           "bilibili.com",
           "b23.tv",
+          "bili2233.cn",
           "xiaohongshu.com",
           "xhslink.com",
           "weibo.com",
