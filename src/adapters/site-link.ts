@@ -379,7 +379,14 @@ export async function bilibiliVideoPlan(
   url: string,
   signal: AbortSignal,
   io = readers,
+  options?: { maxBytes?: number },
 ): Promise<VideoPlan> {
+  const maxBytes =
+    typeof options?.maxBytes === "number" &&
+    Number.isFinite(options.maxBytes) &&
+    options.maxBytes > 0
+      ? options.maxBytes
+      : undefined;
   let targetUrl = url;
   if (isBilibiliShortHost(new URL(targetUrl).hostname) && io.resolve) {
     targetUrl = await io.resolve(targetUrl, signal);
@@ -437,9 +444,13 @@ export async function bilibiliVideoPlan(
       if (value.startsWith("hev") || value.startsWith("hvc")) return 1;
       return 2;
     };
-    const httpsCandidates = (rawUrls: unknown[]): string[] => [
+    const validHttpsUrls = (rawUrls: unknown[]): string[] => [
       ...new Set(
-        orderBilibiliMediaUrls(rawUrls)
+        rawUrls
+          .filter(
+            (item): item is string =>
+              typeof item === "string" && item.trim().length > 0,
+          )
           .map((item) => publicUrl(item, targetUrl))
           .filter((item): item is string => {
             if (!item) return false;
@@ -450,12 +461,120 @@ export async function bilibiliVideoPlan(
             }
           }),
       ),
-    ].slice(0, 8);
+    ];
+    const httpsCandidates = (rawUrls: unknown[]): string[] =>
+      validHttpsUrls(orderBilibiliMediaUrls(rawUrls)).slice(0, 8);
+    interface RankedStream {
+      urls: string[];
+      tierKey: string;
+      estimatedBytes?: number;
+      exactBytes?: number;
+    }
+    const selectStreamUrls = (
+      buckets: RankedStream[][],
+      limit = 8,
+    ): { urls: string[]; exactBytesByUrl: Map<string, number> } => {
+      const orderedEntries: Array<{ url: string; tierKey: string }> = [];
+      const seen = new Set<string>();
+      const exactBytesByUrl = new Map<string, number>();
+      for (const bucket of buckets) {
+        const flat: Array<{
+          url: string;
+          tierKey: string;
+          rank: number;
+          index: number;
+        }> = [];
+        let index = 0;
+        for (const stream of bucket) {
+          for (const candidate of stream.urls) {
+            if (stream.exactBytes !== undefined && !exactBytesByUrl.has(candidate))
+              exactBytesByUrl.set(candidate, stream.exactBytes);
+            flat.push({
+              url: candidate,
+              tierKey: stream.tierKey,
+              rank: bilibiliMediaPriority(candidate),
+              index: index++,
+            });
+          }
+        }
+        flat.sort(
+          (left, right) => left.rank - right.rank || left.index - right.index,
+        );
+        for (const entry of flat) {
+          if (seen.has(entry.url)) continue;
+          seen.add(entry.url);
+          orderedEntries.push({ url: entry.url, tierKey: entry.tierKey });
+        }
+      }
+      if (orderedEntries.length <= limit) {
+        return {
+          urls: orderedEntries.map((entry) => entry.url),
+          exactBytesByUrl,
+        };
+      }
+      // Keep the highest-priority URL from each distinct quality tier so backup
+      // mirrors of one tier cannot crowd out lower-quality fallback tiers.
+      const reserved = new Set<string>();
+      const seenTiers = new Set<string>();
+      for (const entry of orderedEntries) {
+        if (reserved.size >= limit) break;
+        if (seenTiers.has(entry.tierKey)) continue;
+        seenTiers.add(entry.tierKey);
+        reserved.add(entry.url);
+      }
+      const selected = new Set<string>(reserved);
+      for (const entry of orderedEntries) {
+        if (selected.size >= limit) break;
+        selected.add(entry.url);
+      }
+      return {
+        urls: orderedEntries
+          .filter((entry) => selected.has(entry.url))
+          .map((entry) => entry.url),
+        exactBytesByUrl,
+      };
+    };
     const selectPlan = (play: any): VideoPlan | undefined => {
       if (play.cid !== undefined && play.cid !== cid)
         throw new Error("B站媒体分P身份不一致");
       if (play.is_preview || play.is_drm)
         throw new Error("B站返回试看或受保护媒体，不作为完整视频输入");
+      const streamDuration =
+        typeof play.dash?.duration === "number" &&
+        Number.isFinite(play.dash.duration) &&
+        play.dash.duration > 0
+          ? play.dash.duration
+          : duration ??
+            (typeof play.timelength === "number" &&
+            Number.isFinite(play.timelength) &&
+            play.timelength > 0
+              ? play.timelength / 1000
+              : undefined);
+      const exactBytesOf = (row: any): number | undefined =>
+        typeof row?.size === "number" &&
+        Number.isSafeInteger(row.size) &&
+        row.size > 0
+          ? row.size
+          : undefined;
+      const estimateBytesOf = (row: any): number | undefined => {
+        const exact = exactBytesOf(row);
+        if (exact !== undefined) return exact;
+        if (
+          streamDuration &&
+          typeof row?.bandwidth === "number" &&
+          Number.isFinite(row.bandwidth) &&
+          row.bandwidth > 0
+        )
+          return Math.ceil((row.bandwidth * streamDuration) / 8);
+        return undefined;
+      };
+      const rowUrls = (row: any): string[] =>
+        validHttpsUrls([
+          row.baseUrl || row.base_url,
+          ...(Array.isArray(row.backupUrl ?? row.backup_url)
+            ? (row.backupUrl ?? row.backup_url)
+            : []),
+        ]);
       const videos = Array.isArray(play.dash?.video)
         ? [...play.dash.video]
             .filter(
@@ -479,36 +598,136 @@ export async function bilibiliVideoPlan(
             .filter((row: any) => row && typeof row === "object")
             .sort((a: any, b: any) => (b.bandwidth || 0) - (a.bandwidth || 0))
         : [];
-      const videoUrls = httpsCandidates(
-        videos.flatMap((row: any) => [
-          row.baseUrl || row.base_url,
-          ...(Array.isArray(row.backupUrl ?? row.backup_url)
-            ? (row.backupUrl ?? row.backup_url)
-            : []),
-        ]),
-      );
-      const audioUrls = httpsCandidates(
-        audios.flatMap((row: any) => [
-          row.baseUrl || row.base_url,
-          ...(Array.isArray(row.backupUrl ?? row.backup_url)
-            ? (row.backupUrl ?? row.backup_url)
-            : []),
-        ]),
-      );
-      if (videoUrls.length && audioUrls.length)
+      const videoStreams: RankedStream[] = videos
+        .map((row: any) => ({
+          urls: rowUrls(row),
+          tierKey:
+            row.id !== undefined ? `${row.height}:${row.id}` : String(row.height),
+          estimatedBytes: estimateBytesOf(row),
+          exactBytes: exactBytesOf(row),
+        }))
+        .filter((stream) => stream.urls.length > 0);
+      const audioStreams: RankedStream[] = audios
+        .map((row: any) => ({
+          urls: rowUrls(row),
+          tierKey:
+            row.id !== undefined
+              ? String(row.id)
+              : String(row.bandwidth || 0),
+          estimatedBytes: estimateBytesOf(row),
+          exactBytes: exactBytesOf(row),
+        }))
+        .filter((stream) => stream.urls.length > 0);
+      let videoBuckets: RankedStream[][];
+      let audioBuckets: RankedStream[][];
+      if (maxBytes !== undefined) {
+        const knownAudioSizes = audioStreams
+          .map((stream) => stream.estimatedBytes)
+          .filter((value): value is number => value !== undefined);
+        const minAudioBytes = knownAudioSizes.length
+          ? Math.min(...knownAudioSizes)
+          : 0;
+        const fittingVideos = videoStreams.filter(
+          (stream) =>
+            stream.estimatedBytes !== undefined &&
+            stream.estimatedBytes + minAudioBytes <= maxBytes,
+        );
+        const unknownVideos = videoStreams.filter(
+          (stream) => stream.estimatedBytes === undefined,
+        );
+        const oversizedVideos = videoStreams
+          .filter(
+            (stream) =>
+              stream.estimatedBytes !== undefined &&
+              stream.estimatedBytes + minAudioBytes > maxBytes,
+          )
+          .sort(
+            (left, right) =>
+              (left.estimatedBytes ?? Infinity) -
+              (right.estimatedBytes ?? Infinity),
+          );
+        videoBuckets = [fittingVideos, unknownVideos, oversizedVideos];
+
+        const primaryVideoBytes = fittingVideos[0]?.estimatedBytes;
+        const knownVideoSizes = videoStreams
+          .map((stream) => stream.estimatedBytes)
+          .filter((value): value is number => value !== undefined);
+        const minVideoBytes = knownVideoSizes.length
+          ? Math.min(...knownVideoSizes)
+          : 0;
+        const fittingPrimaryAudios =
+          primaryVideoBytes !== undefined
+            ? audioStreams.filter(
+                (stream) =>
+                  stream.estimatedBytes !== undefined &&
+                  primaryVideoBytes + stream.estimatedBytes <= maxBytes,
+              )
+            : [];
+        const primaryAudioSet = new Set(fittingPrimaryAudios);
+        const fittingOtherAudios = audioStreams
+          .filter(
+            (stream) =>
+              !primaryAudioSet.has(stream) &&
+              stream.estimatedBytes !== undefined &&
+              stream.estimatedBytes + minVideoBytes <= maxBytes,
+          )
+          .sort(
+            (left, right) =>
+              (left.estimatedBytes ?? Infinity) -
+              (right.estimatedBytes ?? Infinity),
+          );
+        const unknownAudios = audioStreams.filter(
+          (stream) => stream.estimatedBytes === undefined,
+        );
+        const oversizedAudios = audioStreams
+          .filter(
+            (stream) =>
+              !primaryAudioSet.has(stream) &&
+              stream.estimatedBytes !== undefined &&
+              stream.estimatedBytes + minVideoBytes > maxBytes,
+          )
+          .sort(
+            (left, right) =>
+              (left.estimatedBytes ?? Infinity) -
+              (right.estimatedBytes ?? Infinity),
+          );
+        audioBuckets = [
+          fittingPrimaryAudios,
+          fittingOtherAudios,
+          unknownAudios,
+          oversizedAudios,
+        ];
+      } else {
+        videoBuckets = [videoStreams];
+        audioBuckets = [audioStreams];
+      }
+      const { urls: videoUrls, exactBytesByUrl: videoExactBytes } =
+        selectStreamUrls(videoBuckets);
+      const { urls: audioUrls, exactBytesByUrl: audioExactBytes } =
+        selectStreamUrls(audioBuckets);
+      if (videoUrls.length && audioUrls.length) {
+        const primaryVideoExact = videoExactBytes.get(videoUrls[0]);
+        const primaryAudioExact = audioExactBytes.get(audioUrls[0]);
         return {
           video: {
             url: videoUrls[0],
             ...(videoUrls.length > 1 ? { alternatives: videoUrls.slice(1) } : {}),
             extension: "mp4",
+            ...(primaryVideoExact !== undefined
+              ? { expectedBytes: primaryVideoExact }
+              : {}),
           },
           audio: {
             url: audioUrls[0],
             ...(audioUrls.length > 1 ? { alternatives: audioUrls.slice(1) } : {}),
             extension: "m4a",
+            ...(primaryAudioExact !== undefined
+              ? { expectedBytes: primaryAudioExact }
+              : {}),
           },
           ...(duration ? { duration } : {}),
         };
+      }
       if (Array.isArray(play.durl) && play.durl.length === 1) {
         const durlUrls = httpsCandidates([
           play.durl[0]?.url,
@@ -516,12 +735,14 @@ export async function bilibiliVideoPlan(
             ? play.durl[0].backup_url
             : []),
         ]);
+        const durlExact = exactBytesOf(play.durl[0]);
         if (durlUrls.length)
           return {
             video: {
               url: durlUrls[0],
               ...(durlUrls.length > 1 ? { alternatives: durlUrls.slice(1) } : {}),
               extension: "mp4",
+              ...(durlExact !== undefined ? { expectedBytes: durlExact } : {}),
             },
             ...(duration ? { duration } : {}),
           };

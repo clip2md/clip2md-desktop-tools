@@ -64,4 +64,54 @@ describe('video plan parsing', () => {
       'https://xy12.mcdn.bilivideo.cn/audio-high.m4s',
     ]);
   });
+  it('prefers fitting video+audio formats under maxBytes and preserves lower resolution tiers', () => {
+    const MiB = 1024 * 1024;
+    const formats1080 = Array.from({ length: 8 }, (_, idx) => ({
+      format_id: `3008${idx}`,
+      ext: 'mp4',
+      protocol: 'https',
+      vcodec: 'avc1',
+      acodec: 'none',
+      height: 1080,
+      filesize: 9 * MiB,
+      url: `https://upos-sz-mirrorcos.bilivideo.com/1080-${idx}.m4s`,
+    }));
+    const video480 = {
+      format_id: '30032',
+      ext: 'mp4',
+      protocol: 'https',
+      vcodec: 'avc1',
+      acodec: 'none',
+      height: 480,
+      filesize: 5 * MiB,
+      url: 'https://upos-sz-mirrorcos.bilivideo.com/480.m4s',
+    };
+    const audio2m = {
+      format_id: '30280',
+      ext: 'm4a',
+      protocol: 'https',
+      vcodec: 'none',
+      acodec: 'mp4a.40.2',
+      abr: 128,
+      filesize: 2 * MiB,
+      url: 'https://upos-sz-estgoss.bilivideo.com/audio-2m.m4s',
+    };
+    const raw = JSON.stringify({
+      id: 'BV1Layaz2EiC',
+      webpage_url: 'https://www.bilibili.com/video/BV1Layaz2EiC/',
+      duration: 60,
+      requested_formats: [formats1080[0], audio2m],
+      formats: [...formats1080, video480, audio2m],
+    });
+    const budgeted = parseVideoPlan(raw, 'https://www.bilibili.com/video/BV1Layaz2EiC/', {
+      maxBytes: 10 * MiB,
+    });
+    expect(budgeted.video.url).toBe(video480.url);
+    expect(budgeted.video.expectedBytes).toBe(5 * MiB);
+    expect(budgeted.audio?.url).toBe(audio2m.url);
+
+    const unbudgeted = parseVideoPlan(raw, 'https://www.bilibili.com/video/BV1Layaz2EiC/');
+    expect(unbudgeted.video.url).toBe(formats1080[0].url);
+    expect(unbudgeted.video.alternatives).toContain(video480.url);
+  });
 });

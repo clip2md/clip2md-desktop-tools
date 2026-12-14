@@ -3,8 +3,7 @@ import { PlatformSettingsView } from "./platform-settings";
 import { readAccountProfile, type AccountProfile } from "./account-profile";
 import { observeLogin, type LoginObserver, type LoggedInProfile } from "./login-observer";
 import { checkTranscription, transcribe } from "./transcription";
-import { resolveSource, saveArticle } from "./collector";
-import { downloadPublicMedia } from "./adapters/media-download";
+import { downloadMediaCandidates, resolveSource, saveArticle } from "./collector";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -882,7 +881,13 @@ export default class DesktopTools extends Plugin {
                 for (const [index, source] of sources.entries()) {
                     const part = path.join(directory, String(index));
                     await fs.mkdir(part, { recursive: true, mode: 0o700 });
-                    const media = await downloadPublicMedia(source.url, controller.signal, request.sourceUrl, part, undefined, { maxBytes: remaining, timeoutMs: this.settings.timeoutMinutes * 60000 });
+                    const media = await downloadMediaCandidates(
+                        [source.url, ...(source.alternatives || [])],
+                        controller.signal,
+                        request.sourceUrl,
+                        part,
+                        { maxBytes: remaining, timeoutMs: this.settings.timeoutMinutes * 60000 },
+                    );
                     remaining -= media.bytes;
                     const embedded = path.join(part, "embedded.srt");
                     let text = "";

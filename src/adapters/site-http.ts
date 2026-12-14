@@ -39,6 +39,7 @@ export function publicSourceHeaders(
     belongs("bilibili.com") ||
     belongs("bilivideo.com") ||
     belongs("bilivideo.cn") ||
+    /^upos-[a-z0-9-]+\.akamaized\.net$/.test(host) ||
     host === "b23.tv" ||
     host === "bili2233.cn" ||
     sourceHost === "bilibili.com" ||

@@ -350,7 +350,11 @@ export interface VideoPlan {
   audio?: MediaTrack;
   duration?: number;
 }
-export function parseVideoPlan(raw: string, source: string): VideoPlan {
+export function parseVideoPlan(
+  raw: string,
+  source: string,
+  options?: { maxBytes?: number },
+): VideoPlan {
   if (Buffer.byteLength(raw) > 2 * 1024 * 1024)
     throw new Error("媒体描述超过限制");
   let info: any;
@@ -431,6 +435,26 @@ export function parseVideoPlan(raw: string, source: string): VideoPlan {
   );
   if ((!fallbackVideo.acodec || fallbackVideo.acodec === "none") && !audio && fallbackVideo === video)
     throw new Error("媒体描述缺少可核验音轨");
+  const duration =
+    Number.isFinite(info.duration) && info.duration > 0
+      ? info.duration
+      : undefined;
+  const maxBytes =
+    typeof options?.maxBytes === "number" &&
+    Number.isFinite(options.maxBytes) &&
+    options.maxBytes > 0
+      ? options.maxBytes
+      : undefined;
+  const estimateFormatBytes = (row: any): number | undefined => {
+    if (Number.isSafeInteger(row?.filesize) && row.filesize > 0)
+      return row.filesize;
+    if (Number.isSafeInteger(row?.filesize_approx) && row.filesize_approx > 0)
+      return row.filesize_approx;
+    const kbps = Number(row?.tbr ?? row?.vbr ?? row?.abr);
+    if (duration && Number.isFinite(kbps) && kbps > 0)
+      return Math.ceil((kbps * 1000 * duration) / 8);
+    return undefined;
+  };
   const allFormats: Array<any> = Array.isArray(info.formats) ? info.formats : [];
   const trySafe = (row: any): MediaTrack | undefined => {
     try {
@@ -439,78 +463,200 @@ export function parseVideoPlan(raw: string, source: string): VideoPlan {
       return undefined;
     }
   };
+  interface FormatCandidate {
+    row: any;
+    track: MediaTrack;
+    estimatedBytes?: number;
+  }
+  const pickCandidateItems = (
+    items: FormatCandidate[],
+    tierKeyOf: (row: any) => string,
+    limit = 8,
+  ): FormatCandidate[] => {
+    const unique: Array<FormatCandidate & { tierKey: string }> = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (seen.has(item.track.url)) continue;
+      seen.add(item.track.url);
+      unique.push({ ...item, tierKey: tierKeyOf(item.row) });
+    }
+    if (unique.length <= limit) return unique;
+    // Reserve the best candidate from each distinct quality tier so mirrors or
+    // codecs of one resolution cannot evict lower-quality fallback streams.
+    const reserved = new Set<string>();
+    const seenTiers = new Set<string>();
+    for (const item of unique) {
+      if (reserved.size >= limit) break;
+      if (seenTiers.has(item.tierKey)) continue;
+      seenTiers.add(item.tierKey);
+      reserved.add(item.track.url);
+    }
+    const selected = new Set<string>(reserved);
+    for (const item of unique) {
+      if (selected.size >= limit) break;
+      selected.add(item.track.url);
+    }
+    return unique.filter((item) => selected.has(item.track.url));
+  };
   const withAlternatives = (
     primaryRow: any,
     predicate: (row: any) => boolean,
     compare: (left: any, right: any) => number,
-  ): MediaTrack => {
+    tierKeyOf: (row: any) => string,
+    reservedOtherBytes = 0,
+  ): { track: MediaTrack; headRow: any } => {
     const primaryTrack = safe(primaryRow);
-    const extras = allFormats
+    const primaryItem: FormatCandidate = {
+      row: primaryRow,
+      track: primaryTrack,
+      estimatedBytes: estimateFormatBytes(primaryRow),
+    };
+    const extras: FormatCandidate[] = allFormats
       .filter((row) => row && typeof row === "object" && predicate(row))
-      .map((row) => ({ row, track: trySafe(row) }))
-      .filter((item): item is { row: any; track: MediaTrack } => !!item.track);
-    if (!extras.length) return primaryTrack;
+      .map((row): FormatCandidate | undefined => {
+        const track = trySafe(row);
+        return track
+          ? { row, track, estimatedBytes: estimateFormatBytes(row) }
+          : undefined;
+      })
+      .filter((item): item is FormatCandidate => !!item);
+    if (!extras.length) return { track: primaryTrack, headRow: primaryRow };
+    const compareItems = (a: FormatCandidate, b: FormatCandidate) =>
+      bilibiliMediaPriority(a.track.url) - bilibiliMediaPriority(b.track.url) ||
+      compare(a.row, b.row);
     const primaryRank = bilibiliMediaPriority(primaryTrack.url);
-    const sortedExtras = extras.sort(
-      (a, b) =>
-        bilibiliMediaPriority(a.track.url) - bilibiliMediaPriority(b.track.url) ||
-        compare(a.row, b.row),
-    );
-    // When the requested track points to a flaky PCDN host (rank 2), promote the
-    // highest-ranked non-PCDN mirror of the same track class ahead of it.
-    const promoted =
-      primaryRank === 2
-        ? sortedExtras.find((item) => bilibiliMediaPriority(item.track.url) < 2)
-        : undefined;
-    const head = promoted ? promoted.track : primaryTrack;
-    const candidateUrls = [
-      ...new Set([
-        head.url,
-        ...sortedExtras.map((item) => item.track.url),
-        primaryTrack.url,
-      ]),
-    ].slice(0, 8);
-    const alternatives = candidateUrls.slice(1);
+    let ordered: FormatCandidate[];
+    if (maxBytes !== undefined) {
+      const pool: FormatCandidate[] = [];
+      const seenPool = new Set<string>();
+      for (const item of [primaryItem, ...extras]) {
+        if (seenPool.has(item.track.url)) continue;
+        seenPool.add(item.track.url);
+        pool.push(item);
+      }
+      const fitting = pool
+        .filter(
+          (item) =>
+            item.estimatedBytes !== undefined &&
+            item.estimatedBytes + reservedOtherBytes <= maxBytes,
+        )
+        .sort(compareItems);
+      const unknown = pool
+        .filter((item) => item.estimatedBytes === undefined)
+        .sort(compareItems);
+      const oversized = pool
+        .filter(
+          (item) =>
+            item.estimatedBytes !== undefined &&
+            item.estimatedBytes + reservedOtherBytes > maxBytes,
+        )
+        .sort(
+          (left, right) =>
+            (left.estimatedBytes ?? Infinity) -
+              (right.estimatedBytes ?? Infinity) || compareItems(left, right),
+        );
+      if (
+        primaryItem.estimatedBytes !== undefined &&
+        primaryItem.estimatedBytes + reservedOtherBytes > maxBytes
+      ) {
+        ordered = [...fitting, ...unknown, ...oversized];
+      } else {
+        const promoted =
+          primaryRank === 2
+            ? [...fitting, ...unknown, ...oversized].find(
+                (item) => bilibiliMediaPriority(item.track.url) < 2,
+              )
+            : undefined;
+        const headItem = promoted || primaryItem;
+        ordered = [headItem, ...fitting, ...unknown, ...oversized];
+      }
+    } else {
+      const sortedExtras = extras.sort(compareItems);
+      // When the requested track points to a flaky PCDN host (rank 2), promote the
+      // highest-ranked non-PCDN mirror of the same track class ahead of it.
+      const promoted =
+        primaryRank === 2
+          ? sortedExtras.find((item) => bilibiliMediaPriority(item.track.url) < 2)
+          : undefined;
+      const headItem = promoted || primaryItem;
+      ordered = [headItem, ...sortedExtras, primaryItem];
+    }
+    const picked = pickCandidateItems(ordered, tierKeyOf, 8);
+    const head = picked[0];
+    const alternatives = picked.slice(1).map((item) => item.track.url);
     return {
-      ...head,
-      ...(alternatives.length ? { alternatives } : {}),
+      headRow: head.row,
+      track: {
+        ...head.track,
+        ...(alternatives.length ? { alternatives } : {}),
+      },
     };
   };
   const primaryHasAudio =
     fallbackVideo.acodec && fallbackVideo.acodec !== "none";
-  const videoTrack = withAlternatives(
+  const videoPredicate = (row: any) =>
+    !!row.vcodec &&
+    row.vcodec !== "none" &&
+    Number.isFinite(row.height) &&
+    row.height > 0 &&
+    row.height <= 1080 &&
+    (audio
+      ? !row.acodec || row.acodec === "none"
+      : primaryHasAudio
+        ? !!row.acodec && row.acodec !== "none"
+        : true);
+  const audioPredicate = (row: any) =>
+    row.vcodec === "none" && !!row.acodec && row.acodec !== "none";
+  const knownAudioEstimates = audio
+    ? [audio, ...allFormats.filter((row) => row && typeof row === "object" && audioPredicate(row))]
+        .filter((row) => !!trySafe(row))
+        .map((row) => estimateFormatBytes(row))
+        .filter((value): value is number => value !== undefined)
+    : [];
+  const minAudioBytes = knownAudioEstimates.length
+    ? Math.min(...knownAudioEstimates)
+    : 0;
+  const videoSelected = withAlternatives(
     fallbackVideo,
-    (row) =>
-      !!row.vcodec &&
-      row.vcodec !== "none" &&
-      Number.isFinite(row.height) &&
-      row.height > 0 &&
-      row.height <= 1080 &&
-      (audio
-        ? !row.acodec || row.acodec === "none"
-        : primaryHasAudio
-          ? !!row.acodec && row.acodec !== "none"
-          : true),
+    videoPredicate,
     (left, right) =>
       (Number(right.height) || 0) - (Number(left.height) || 0) ||
       (Number(right.tbr ?? right.vbr) || 0) - (Number(left.tbr ?? left.vbr) || 0),
+    (row) => String(Number(row.height) || 0),
+    minAudioBytes,
   );
-  const audioTrack = audio
+  const knownVideoEstimates = [
+    fallbackVideo,
+    ...allFormats.filter((row) => row && typeof row === "object" && videoPredicate(row)),
+  ]
+    .filter((row) => !!trySafe(row))
+    .map((row) => estimateFormatBytes(row))
+    .filter((value): value is number => value !== undefined);
+  const minVideoBytes = knownVideoEstimates.length
+    ? Math.min(...knownVideoEstimates)
+    : 0;
+  const selectedVideoBytes = estimateFormatBytes(videoSelected.headRow);
+  const reservedVideoBytesForAudio =
+    maxBytes !== undefined &&
+    selectedVideoBytes !== undefined &&
+    selectedVideoBytes + minAudioBytes <= maxBytes
+      ? selectedVideoBytes
+      : minVideoBytes;
+  const audioSelected = audio
     ? withAlternatives(
         audio,
-        (row) => row.vcodec === "none" && !!row.acodec && row.acodec !== "none",
+        audioPredicate,
         (left, right) =>
           (Number(right.abr ?? right.tbr) || 0) -
           (Number(left.abr ?? left.tbr) || 0),
+        (row) => String(Math.round(Number(row.abr ?? row.tbr) || 0)),
+        reservedVideoBytesForAudio,
       )
     : undefined;
   return {
-    video: videoTrack,
-    audio: audioTrack,
-    duration:
-      Number.isFinite(info.duration) && info.duration > 0
-        ? info.duration
-        : undefined,
+    video: videoSelected.track,
+    audio: audioSelected?.track,
+    duration,
   };
 }
 export async function discoverVideo(
@@ -573,6 +719,7 @@ export async function discoverVideo(
         return parseVideoPlan(
           await runTool(settings.ytdlp, args, directory, signal),
           url,
+          { maxBytes: settings.maxBytes },
         );
       },
     );

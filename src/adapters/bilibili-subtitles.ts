@@ -1,4 +1,22 @@
 /** Bilibili public JSON cues use seconds; this does not prove full-video coverage. */
+const NON_SPEECH_LABEL =
+  "(?:背景音乐|纯音乐|片头音乐|片尾音乐|片头曲|片尾曲|音乐|伴奏|歌声|演唱|掌声|鼓掌|笑声|欢呼|音效|静音|沉默|\\b(?:background\\s+music|instrumental|applause|laughter|cheering|singing|silence|music|bgm)\\b)";
+const BRACKETED_NON_SPEECH = new RegExp(
+  `[[(（【<《]\\s*${NON_SPEECH_LABEL}\\s*[\\])）】>》]`,
+  "gi",
+);
+const NON_SPEECH_TOKEN = new RegExp(NON_SPEECH_LABEL, "gi");
+
+function isNonSpeechCue(content: string): boolean {
+  const stripped = content
+    .normalize("NFKC")
+    .replace(/[♩♪♫♬♭♮♯🎵🎶🎤🎧]+/gu, " ")
+    .replace(BRACKETED_NON_SPEECH, " ")
+    .replace(NON_SPEECH_TOKEN, " ")
+    .replace(/[\s\p{P}\p{S}]+/gu, "");
+  return stripped.length === 0;
+}
+
 export function bilibiliSubtitleMarkdown(
   payload: any,
   duration?: number,
@@ -12,6 +30,7 @@ export function bilibiliSubtitleMarkdown(
       ? duration + 1
       : undefined;
   let previous = -1;
+  let hasSpoken = false;
   const output: string[] = [];
   for (const row of rows) {
     if (
@@ -31,6 +50,7 @@ export function bilibiliSubtitleMarkdown(
     )
       return;
     previous = row.from;
+    if (!isNonSpeechCue(row.content)) hasSpoken = true;
     const seconds = Math.floor(row.from);
     const clock = [
       Math.floor(seconds / 3600),
@@ -43,5 +63,6 @@ export function bilibiliSubtitleMarkdown(
       `[${clock}] ${row.content.replace(/[\\`*_[\]<>]/g, "\\$&").trim()}`,
     );
   }
+  if (!hasSpoken) return;
   return output.join("\n\n");
 }

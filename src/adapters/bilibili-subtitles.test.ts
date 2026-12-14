@@ -247,4 +247,152 @@ describe("Bilibili source subtitle timeline", () => {
     expect(result.content.markdown).toContain("短链字幕");
     expect(io.page).toHaveBeenCalledWith("https://bili2233.cn/50uAK4Q", expect.any(AbortSignal));
   });
+  it("prioritizes fitting video+audio DASH streams under maxBytes and preserves lower quality tiers despite many 1080p mirrors", async () => {
+    const MiB = 1024 * 1024;
+    const tenSecondsToBps = (bytes: number) => Math.ceil((bytes * 8) / 10);
+    const makeIo = () =>
+      readers([
+        view(),
+        {
+          code: 0,
+          data: {
+            cid: 2,
+            dash: {
+              video: [
+                {
+                  id: 80,
+                  height: 1080,
+                  codecs: "avc1.640033",
+                  bandwidth: tenSecondsToBps(9 * MiB),
+                  baseUrl: "https://upos-sz-mirrorcos.bilivideo.com/1080-1.m4s",
+                  backupUrl: [
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-2.m4s",
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-3.m4s",
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-4.m4s",
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-5.m4s",
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-6.m4s",
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-7.m4s",
+                    "https://upos-sz-mirrorcos.bilivideo.com/1080-8.m4s",
+                  ],
+                },
+                {
+                  id: 64,
+                  height: 720,
+                  codecs: "avc1.64001f",
+                  bandwidth: tenSecondsToBps(8.5 * MiB),
+                  baseUrl: "https://upos-sz-mirrorhw.bilivideo.com/720-1.m4s",
+                },
+                {
+                  id: 32,
+                  height: 480,
+                  codecs: "avc1.64001e",
+                  bandwidth: tenSecondsToBps(5 * MiB),
+                  baseUrl: "https://upos-sz-estgoss.bilivideo.com/480-1.m4s",
+                  backupUrl: ["https://upos-sz-mirrorcos.bilivideo.com/480-2.m4s"],
+                },
+                {
+                  id: 16,
+                  height: 360,
+                  codecs: "avc1.64001e",
+                  bandwidth: tenSecondsToBps(3 * MiB),
+                  baseUrl: "https://upos-sz-mirrorcos.bilivideo.com/360-1.m4s",
+                },
+              ],
+              audio: [
+                {
+                  id: 30280,
+                  bandwidth: tenSecondsToBps(2 * MiB),
+                  baseUrl: "https://upos-sz-estgoss.bilivideo.com/audio-2m.m4s",
+                },
+              ],
+            },
+          },
+        },
+      ]);
+    // With maxBytes = 10 MiB: 1080p (9 MiB + 2 MiB) and 720p (8.5 + 2) overflow,
+    // so 480p (5 + 2 <= 10) is ordered first ahead of 360p and oversized tiers.
+    const budgeted = await bilibiliVideoPlan(url, signal(), makeIo(), {
+      maxBytes: 10 * MiB,
+    });
+    const budgetedUrls = [budgeted.video.url, ...(budgeted.video.alternatives || [])];
+    expect(budgeted.video.url).toBe("https://upos-sz-estgoss.bilivideo.com/480-1.m4s");
+    expect(budgetedUrls.indexOf("https://upos-sz-estgoss.bilivideo.com/480-1.m4s")).toBeLessThan(
+      budgetedUrls.indexOf("https://upos-sz-mirrorcos.bilivideo.com/1080-1.m4s"),
+    );
+    expect(budgetedUrls).toContain("https://upos-sz-mirrorcos.bilivideo.com/360-1.m4s");
+    expect(budgetedUrls.length).toBeLessThanOrEqual(8);
+
+    // Even without maxBytes, 8 mirrors of 1080p must NOT evict 720p/480p/360p tiers.
+    const unbudgeted = await bilibiliVideoPlan(url, signal(), makeIo());
+    const unbudgetedUrls = [
+      unbudgeted.video.url,
+      ...(unbudgeted.video.alternatives || []),
+    ];
+    expect(unbudgeted.video.url).toBe("https://upos-sz-mirrorcos.bilivideo.com/1080-1.m4s");
+    expect(unbudgetedUrls).toContain("https://upos-sz-mirrorhw.bilivideo.com/720-1.m4s");
+    expect(unbudgetedUrls).toContain("https://upos-sz-estgoss.bilivideo.com/480-1.m4s");
+    expect(unbudgetedUrls).toContain("https://upos-sz-mirrorcos.bilivideo.com/360-1.m4s");
+    expect(unbudgetedUrls).toHaveLength(8);
+  });
+  it.each([
+    [
+      cue(0, 2, "♪ 音乐 ♪"),
+      cue(3, 5, "♪ 音乐 ♪"),
+      cue(6, 9, "♪ 音乐 ♪"),
+    ],
+    [cue(0, 2, "[背景音乐]"), cue(3, 5, "（BGM）"), cue(6, 8, "[Applause]")],
+    [cue(0, 2, "🎵 🎶"), cue(3, 5, "(Music)"), cue(6, 8, "...")],
+  ])(
+    "rejects music-only or non-speech Bilibili subtitle tracks: %#",
+    (...rows) => {
+      expect(bilibiliSubtitleMarkdown({ body: rows }, 10)).toBeUndefined();
+    },
+  );
+  it("keeps Bilibili subtitle tracks that combine music markers with real spoken cues", () => {
+    expect(
+      bilibiliSubtitleMarkdown(
+        {
+          body: [
+            cue(0, 2, "♪ 音乐 ♪"),
+            cue(3, 6, "这首音乐非常适合用来演示字幕过滤"),
+            cue(7, 9, "♪ 音乐 ♪"),
+          ],
+        },
+        10,
+      ),
+    ).toContain("这首音乐非常适合用来演示字幕过滤");
+  });
+  it("falls back from a music-only Bilibili subtitle track to audio media for local transcription", async () => {
+    const io = readers([
+      view(),
+      player(),
+      {
+        body: [
+          cue(0, 2, "♪ 音乐 ♪"),
+          cue(3, 5, "♪ 音乐 ♪"),
+          cue(6, 9, "♪ 音乐 ♪"),
+        ],
+      },
+      {
+        code: 0,
+        data: {
+          cid: 2,
+          dash: {
+            audio: [
+              {
+                baseUrl: "https://upos-sz-mirrorcosov.bilivideo.com/audio.m4s",
+              },
+            ],
+          },
+        },
+      },
+    ]);
+    const result = await bilibiliLink(url, signal(), io);
+    expect(result.content.markdown).toBe("");
+    expect(result.content.transcription_source).toBeUndefined();
+    expect(result.media?.url).toBe(
+      "https://upos-sz-mirrorcosov.bilivideo.com/audio.m4s",
+    );
+    expect(result.content.warnings).toHaveLength(1);
+  });
 });

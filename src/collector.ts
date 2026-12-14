@@ -48,7 +48,120 @@ export function uniqueMediaCandidates(
     return [...uniqueMap.entries()].slice(0, 8);
 }
 
-async function downloadMediaCandidates(
+interface DownloadedCandidate {
+    media: DownloadedMedia;
+    candidateIndex: number;
+}
+function isMediaSizeLimitError(error: unknown): boolean {
+    if (error instanceof MediaCandidateUnavailable && error.code === "MEDIA_SIZE_LIMIT")
+        return true;
+    const message = error instanceof Error ? error.message : "";
+    return /超过本次下载大小限制|视频超过本地下载上限|合并后视频超过大小上限/.test(message);
+}
+function sanitizedMediaHost(value: string): string {
+    try {
+        const host = new URL(value).hostname.toLowerCase();
+        return /^[a-z0-9.-]{1,120}$/.test(host) ? host : "unknown-host";
+    } catch {
+        return "unknown-host";
+    }
+}
+function candidateFailureCode(error: unknown): string {
+    const status = (error as { status?: unknown })?.status;
+    if (typeof status === "number" && Number.isFinite(status) && status > 0)
+        return String(status);
+    if (error instanceof MediaCandidateUnavailable && error.code)
+        return error.code;
+    const message = error instanceof Error ? error.message : "";
+    const httpMatch = message.match(/HTTP\s+(\d{3})\b/);
+    if (httpMatch) return httpMatch[1];
+    if (/连接超时/.test(message)) return "timeout";
+    if (/连接中断/.test(message)) return "reset";
+    if (/访问验证页/.test(message)) return "verify";
+    if (isMediaSizeLimitError(error)) return "size-limit";
+    return "error";
+}
+function summarizeCandidateFailures(
+    attempts: Array<{ host: string; code: string }>,
+): string {
+    if (!attempts.length) return "";
+    const counts = new Map<string, number>();
+    for (const item of attempts) {
+        const key = `${item.host}:${item.code}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const parts = [...counts.entries()].map(([entry, count]) =>
+        count > 1 ? `${entry}×${count}` : entry,
+    );
+    return `（共尝试 ${attempts.length} 个节点：${parts.join("，")}）`;
+}
+function withFailureDetail(error: Error, detail: string): Error {
+    if (!detail || error.message.includes(detail)) return error;
+    const wrapped =
+        error instanceof MediaCandidateUnavailable
+            ? new MediaCandidateUnavailable(`${error.message}${detail}`, error.code)
+            : new Error(`${error.message}${detail}`);
+    const status = (error as { status?: unknown }).status;
+    if (typeof status === "number" && Number.isFinite(status))
+        Object.assign(wrapped, { status });
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && !(wrapped instanceof MediaCandidateUnavailable))
+        Object.assign(wrapped, { code });
+    return wrapped;
+}
+async function downloadMediaCandidateWithIndex(
+    urls: string[],
+    signal: AbortSignal,
+    referer: string,
+    directory: string,
+    options: {
+        maxBytes: number;
+        timeoutMs: number;
+        proxy?: string;
+        decryptKeys?: Array<string | undefined>;
+    },
+    progress?: (bytes: number, total?: number) => void,
+): Promise<DownloadedCandidate> {
+    let last: unknown;
+    let sizeLimitError: Error | undefined;
+    const attempts: Array<{ host: string; code: string }> = [];
+    const unique = uniqueMediaCandidates(urls, options.decryptKeys);
+    for (let candidateIndex = 0; candidateIndex < unique.length; candidateIndex++) {
+        const [url, decryptKey] = unique[candidateIndex];
+        const { decryptKeys: _decryptKeys, ...downloadOptions } = options;
+        try {
+            const media = await downloadPublicMedia(
+                url,
+                signal,
+                referer,
+                directory,
+                progress,
+                {
+                    ...downloadOptions,
+                    ...(decryptKey ? { decryptKey } : {}),
+                },
+            );
+            return { media, candidateIndex };
+        } catch (error) {
+            if (signal.aborted) throw error;
+            last = error;
+            attempts.push({
+                host: sanitizedMediaHost(url),
+                code: candidateFailureCode(error),
+            });
+            if (!sizeLimitError && isMediaSizeLimitError(error))
+                sizeLimitError = error instanceof Error ? error : new Error(String(error));
+            const message = error instanceof Error ? error.message : "";
+            if (!(error instanceof MediaCandidateUnavailable) && !/HTTP (?:403|404|410|429|5\d\d)\b|连接中断|连接超时|访问验证页|超过本次下载大小限制/.test(message))
+                throw error;
+        }
+    }
+    const summary = summarizeCandidateFailures(attempts);
+    if (sizeLimitError) throw withFailureDetail(sizeLimitError, summary);
+    const base = last instanceof Error ? last : new Error("原站没有可用的媒体地址");
+    throw withFailureDetail(base, summary);
+}
+export async function downloadMediaCandidates(
     urls: string[],
     signal: AbortSignal,
     referer: string,
@@ -61,31 +174,7 @@ async function downloadMediaCandidates(
     },
     progress?: (bytes: number, total?: number) => void,
 ): Promise<DownloadedMedia> {
-    let last: unknown;
-    const unique = uniqueMediaCandidates(urls, options.decryptKeys);
-    for (const [url, decryptKey] of unique) {
-        const { decryptKeys: _decryptKeys, ...downloadOptions } = options;
-        try {
-            return await downloadPublicMedia(
-                url,
-                signal,
-                referer,
-                directory,
-                progress,
-                {
-                    ...downloadOptions,
-                    ...(decryptKey ? { decryptKey } : {}),
-                },
-            );
-        } catch (error) {
-            if (signal.aborted) throw error;
-            last = error;
-            const message = error instanceof Error ? error.message : "";
-            if (!(error instanceof MediaCandidateUnavailable) && !/HTTP (?:403|404|410|429|5\d\d)\b|连接中断|连接超时/.test(message))
-                throw error;
-        }
-    }
-    throw last instanceof Error ? last : new Error("原站没有可用的媒体地址");
+    return (await downloadMediaCandidateWithIndex(urls, signal, referer, directory, options, progress)).media;
 }
 function isExpiredMediaError(error: unknown): boolean {
     const message = error instanceof Error ? error.message : "";
@@ -554,7 +643,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                 if (signal.aborted) return false;
                 if (error instanceof MediaCandidateUnavailable) return true;
                 const message = error instanceof Error ? error.message : "";
-                return /HTTP (?:403|404|410|429|5\d\d)\b|连接中断|连接超时|原站没有可用的媒体地址/.test(message);
+                return /HTTP (?:403|404|410|429|5\d\d)\b|连接中断|连接超时|原站没有可用的媒体地址|访问验证页|超过本次下载大小限制|视频超过本地下载上限|合并后视频超过大小上限/.test(message);
             };
             let bilibiliFallbackUsed = false;
             let plan: VideoPlan;
@@ -567,22 +656,53 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     throw error;
                 bilibiliFallbackUsed = true;
                 progress("正在改用B站备用媒体接口");
-                plan = await bilibiliVideoPlan(sourceUrl, signal);
+                plan = await bilibiliVideoPlan(sourceUrl, signal, undefined, { maxBytes: settings.maxBytes });
             }
-            let budget = settings.maxBytes;
             const deadline = Date.now() + settings.timeoutMinutes * 60000;
             let refreshed = false;
             let douyinRefreshed = false;
-            const acquire = async (track: typeof plan.video, index: number) => {
-                if (track.expectedBytes && !track.alternatives?.length && track.expectedBytes > budget)
+            let downgradeAttempt = 0;
+            interface AcquiredTrack {
+                media: DownloadedMedia;
+                remainingCandidates: string[];
+            }
+            const removeMediaFile = async (media?: DownloadedMedia) => {
+                if (!media) return;
+                await fs.rm(media.path, { force: true }).catch(() => undefined);
+            };
+            const acquireTrack = async (
+                track: typeof plan.video,
+                kind: "video" | "audio",
+                slot: string,
+                maxBytes: number,
+                overrideCandidates?: string[],
+            ): Promise<AcquiredTrack> => {
+                const allCandidates = overrideCandidates
+                    ? uniqueMediaCandidates(overrideCandidates).map(([url]) => url)
+                    : uniqueMediaCandidates([track.url, ...(track.alternatives || [])]).map(([url]) => url);
+                if (
+                    maxBytes < 1 ||
+                    !allCandidates.length ||
+                    (!overrideCandidates && track.expectedBytes && allCandidates.length === 1 && track.expectedBytes > maxBytes)
+                )
                     throw new Error("视频超过本地下载上限");
-                const options = { maxBytes: budget, timeoutMs: Math.max(1, deadline - Date.now()), ...(mediaProxy ? { proxy: mediaProxy.url } : {}) };
-                const candidates = [track.url, ...(track.alternatives || [])];
+                const options = { maxBytes, timeoutMs: Math.max(1, deadline - Date.now()), ...(mediaProxy ? { proxy: mediaProxy.url } : {}) };
                 const onProgress = (bytes: number) => progress(`下载媒体 ${(bytes / 1024 / 1024).toFixed(1)} MiB`);
                 try {
-                    return await downloadMediaCandidates(candidates, signal, context.sourceUrl, path.join(directory, String(index)), options, onProgress);
+                    const downloaded = await downloadMediaCandidateWithIndex(
+                        allCandidates,
+                        signal,
+                        context.sourceUrl,
+                        path.join(directory, slot),
+                        options,
+                        onProgress,
+                    );
+                    return {
+                        media: downloaded.media,
+                        remainingCandidates: allCandidates.slice(downloaded.candidateIndex + 1),
+                    };
                 } catch (error) {
-                    if (platform === "douyin" && index === 0 && !douyinRefreshed && isExpiredMediaError(error)) {
+                    if (platform === "douyin" && kind === "video" && !overrideCandidates && !douyinRefreshed && isExpiredMediaError(error)) {
                         douyinRefreshed = true;
                         progress("抖音媒体签名已失效，正在重新载入原站");
                         const refreshedSource = await refreshDouyinMedia(context, sessions, signal);
@@ -591,9 +711,9 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                             : [];
                         if (candidates.length) {
                             try {
-                                const latest = await downloadMediaCandidates(candidates, signal, context.sourceUrl, path.join(directory, String(index)), options);
+                                const latest = await downloadMediaCandidates(candidates, signal, context.sourceUrl, path.join(directory, slot), options);
                                 if (refreshedSource?.content) detected = refreshedSource;
-                                return latest;
+                                return { media: latest, remainingCandidates: [] };
                             } catch (refreshedError) {
                                 if (!isExpiredMediaError(refreshedError)) throw refreshedError;
                             }
@@ -614,9 +734,9 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                                     await fallbackProxy.close();
                                 }
                             })();
-                        return await fingerprint(complete, "mkv", signal);
+                        return { media: await fingerprint(complete, "mkv", signal), remainingCandidates: [] };
                     }
-                    if (platform !== "youtube" || refreshed || !isExpiredMediaError(error))
+                    if (platform !== "youtube" || overrideCandidates || refreshed || !isExpiredMediaError(error))
                         throw error;
                     refreshed = true;
                     progress("媒体签名已刷新，重新获取 YouTube 地址");
@@ -625,41 +745,159 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                         plan = mediaProxy
                             ? await discoverVideo(sourceUrl, settings, directory, signal, refreshedCookies, mediaProxy)
                             : await discoverVideo(sourceUrl, settings, directory, signal, refreshedCookies);
-                        const next = index === 0 ? plan.video : plan.audio;
+                        const next = kind === "video" ? plan.video : plan.audio;
                         if (!next) throw error;
-                        return await downloadMediaCandidates([next.url, ...(next.alternatives || [])], signal, context.sourceUrl, path.join(directory, String(index)), options, onProgress);
+                        const nextCandidates = uniqueMediaCandidates([next.url, ...(next.alternatives || [])]).map(([url]) => url);
+                        const downloaded = await downloadMediaCandidateWithIndex(
+                            nextCandidates,
+                            signal,
+                            context.sourceUrl,
+                            path.join(directory, slot),
+                            options,
+                            onProgress,
+                        );
+                        return {
+                            media: downloaded.media,
+                            remainingCandidates: nextCandidates.slice(downloaded.candidateIndex + 1),
+                        };
                     } catch (retryError) {
-                        if (index !== 0 || !mediaProxy) throw retryError;
+                        if (kind !== "video" || !mediaProxy) throw retryError;
                         progress("原站拒绝直接媒体请求，改用 YouTube 本地工具下载");
                         const complete = await downloadYouTubeMedia(sourceUrl, settings, directory, signal, refreshedCookies, mediaProxy);
                         plan = { ...plan, audio: undefined };
-                        return await fingerprint(complete, "mkv", signal);
+                        return { media: await fingerprint(complete, "mkv", signal), remainingCandidates: [] };
                     }
                 }
             };
-            let video: DownloadedMedia;
-            let audio: DownloadedMedia | undefined;
-            try {
-                video = await acquire(plan.video, 0);
-                budget -= video.bytes;
-                audio = plan.audio ? await acquire(plan.audio, 1) : undefined;
-                if (audio) budget -= audio.bytes;
-            } catch (error) {
-                if (platform !== "bilibili" || bilibiliFallbackUsed || !isRecoverableBilibiliMediaError(error))
-                    throw error;
-                bilibiliFallbackUsed = true;
-                progress("B站主节点拒绝媒体请求，正在切换备用镜像");
-                plan = await bilibiliVideoPlan(sourceUrl, signal);
-                budget = settings.maxBytes;
-                video = await acquire(plan.video, 2);
-                budget -= video.bytes;
-                audio = plan.audio ? await acquire(plan.audio, 3) : undefined;
-                if (audio) budget -= audio.bytes;
-            }
-            let output = video;
-            if (audio) {
+            const acquireVideoAndAudio = async (
+                videoSlot: number,
+                audioSlot: number,
+            ): Promise<{
+                video: DownloadedMedia;
+                audio?: DownloadedMedia;
+                remainingVideoCandidates: string[];
+                remainingAudioCandidates: string[];
+            }> => {
+                // Reserve exact single-track audio bytes up front so oversized video
+                // candidates fail Content-Length checks before consuming the budget.
+                const reservedAudioBytes =
+                    plan.audio?.expectedBytes &&
+                    plan.audio.expectedBytes > 0 &&
+                    !plan.audio.alternatives?.length
+                        ? plan.audio.expectedBytes
+                        : 0;
+                const initialVideoBudget =
+                    reservedAudioBytes > 0
+                        ? settings.maxBytes - reservedAudioBytes
+                        : settings.maxBytes;
+                const firstVideo = await acquireTrack(
+                    plan.video,
+                    "video",
+                    String(videoSlot),
+                    initialVideoBudget,
+                );
+                const video = firstVideo.media;
+                const remainingVideoCandidates = firstVideo.remainingCandidates;
+                if (!plan.audio)
+                    return {
+                        video,
+                        audio: undefined,
+                        remainingVideoCandidates,
+                        remainingAudioCandidates: [],
+                    };
+                const audioTrack = plan.audio;
+                const remainingAudioBudget = settings.maxBytes - video.bytes;
+                try {
+                    const firstAudio = await acquireTrack(
+                        audioTrack,
+                        "audio",
+                        String(audioSlot),
+                        remainingAudioBudget,
+                    );
+                    return {
+                        video,
+                        audio: firstAudio.media,
+                        remainingVideoCandidates,
+                        remainingAudioCandidates: firstAudio.remainingCandidates,
+                    };
+                } catch (audioError) {
+                    if (
+                        signal.aborted ||
+                        !isMediaSizeLimitError(audioError) ||
+                        !remainingVideoCandidates.length ||
+                        video.bytes <= 0
+                    ) {
+                        await removeMediaFile(video);
+                        throw audioError;
+                    }
+                    // Audio exceeded the remaining budget after a larger video track.
+                    // Discard the oversized video, download audio under the full budget
+                    // to obtain its exact byte size, and downgrade to a smaller video track.
+                    await removeMediaFile(video);
+                    progress("音频超出剩余大小预算，正在改用更小清晰度视频");
+                    let audioResult = await acquireTrack(
+                        audioTrack,
+                        "audio",
+                        `${audioSlot}-fit-${++downgradeAttempt}`,
+                        settings.maxBytes,
+                    );
+                    for (;;) {
+                        const audio = audioResult.media;
+                        const videoBudget = settings.maxBytes - audio.bytes;
+                        if (videoBudget >= 1) {
+                            try {
+                                const downgraded = await acquireTrack(
+                                    plan.video,
+                                    "video",
+                                    `${videoSlot}-downgrade-${++downgradeAttempt}`,
+                                    videoBudget,
+                                    remainingVideoCandidates,
+                                );
+                                return {
+                                    video: downgraded.media,
+                                    audio,
+                                    remainingVideoCandidates: downgraded.remainingCandidates,
+                                    remainingAudioCandidates: audioResult.remainingCandidates,
+                                };
+                            } catch (videoError) {
+                                await removeMediaFile(audio);
+                                if (
+                                    signal.aborted ||
+                                    !isMediaSizeLimitError(videoError) ||
+                                    !audioResult.remainingCandidates.length ||
+                                    audio.bytes <= 1
+                                )
+                                    throw videoError;
+                                audioResult = await acquireTrack(
+                                    audioTrack,
+                                    "audio",
+                                    `${audioSlot}-fit-${++downgradeAttempt}`,
+                                    audio.bytes - 1,
+                                    audioResult.remainingCandidates,
+                                );
+                                continue;
+                            }
+                        }
+                        await removeMediaFile(audio);
+                        if (!audioResult.remainingCandidates.length || audio.bytes <= 1)
+                            throw new Error("视频超过本地下载上限");
+                        audioResult = await acquireTrack(
+                            audioTrack,
+                            "audio",
+                            `${audioSlot}-fit-${++downgradeAttempt}`,
+                            audio.bytes - 1,
+                            audioResult.remainingCandidates,
+                        );
+                    }
+                }
+            };
+            const muxVideoAndAudio = async (
+                videoTrack: DownloadedMedia,
+                audioTrack: DownloadedMedia,
+                target: string,
+            ): Promise<DownloadedMedia> => {
                 progress("正在合并本地音视频");
-                const target = path.join(directory, "complete.mkv");
+                await fs.rm(target, { force: true }).catch(() => undefined);
                 await runTool(settings.ffmpeg, [
                     "-nostdin",
                     "-hide_banner",
@@ -668,11 +906,11 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     "-protocol_whitelist",
                     "file,pipe",
                     "-i",
-                    video.path,
+                    videoTrack.path,
                     "-protocol_whitelist",
                     "file,pipe",
                     "-i",
-                    audio.path,
+                    audioTrack.path,
                     "-map",
                     "0:v:0",
                     "-map",
@@ -682,7 +920,202 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     "-n",
                     target,
                 ], directory, signal, Math.max(1, deadline - Date.now()));
-                output = await fingerprint(target, "mkv", signal);
+                return await fingerprint(target, "mkv", signal);
+            };
+            const acquireAndMux = async (
+                videoSlot: number,
+                audioSlot: number,
+            ): Promise<DownloadedMedia> => {
+                const initial = await acquireVideoAndAudio(videoSlot, audioSlot);
+                if (!initial.audio) return initial.video;
+                let video = initial.video;
+                let audio: DownloadedMedia = initial.audio;
+                let remainingVideoCandidates = initial.remainingVideoCandidates;
+                let remainingAudioCandidates = initial.remainingAudioCandidates;
+                let deferredVideoDowngradeError: Error | undefined;
+                const target = path.join(directory, "complete.mkv");
+                const cleanupTracks = async () => {
+                    await removeMediaFile(video);
+                    await removeMediaFile(audio);
+                };
+                const muxCurrent = async (): Promise<DownloadedMedia> => {
+                    try {
+                        return await muxVideoAndAudio(video, audio, target);
+                    } catch (error) {
+                        await fs.rm(target, { force: true }).catch(() => undefined);
+                        await cleanupTracks();
+                        throw error;
+                    }
+                };
+                let output = await muxCurrent();
+                while (output.bytes > settings.maxBytes) {
+                    const excess = output.bytes - settings.maxBytes;
+                    await removeMediaFile(output);
+                    if (signal.aborted) {
+                        await cleanupTracks();
+                        signal.throwIfAborted();
+                    }
+                    if (remainingVideoCandidates.length > 0) {
+                        const nextVideoBudget = Math.min(
+                            video.bytes - 1,
+                            settings.maxBytes - audio.bytes - Math.max(1, excess),
+                        );
+                        if (nextVideoBudget >= 1) {
+                            progress("合并后超出大小上限，正在改用更小清晰度视频");
+                            let downgradedVideo: AcquiredTrack | undefined;
+                            try {
+                                downgradedVideo = await acquireTrack(
+                                    plan.video,
+                                    "video",
+                                    `${videoSlot}-downgrade-${++downgradeAttempt}`,
+                                    nextVideoBudget,
+                                    remainingVideoCandidates,
+                                );
+                            } catch (error) {
+                                if (signal.aborted) {
+                                    await cleanupTracks();
+                                    throw error;
+                                }
+                                if (!isMediaSizeLimitError(error)) {
+                                    const canTryAudioDowngrade = Boolean(
+                                        plan.audio &&
+                                        remainingAudioCandidates.length > 0 &&
+                                        audio.bytes > 1,
+                                    );
+                                    if (!canTryAudioDowngrade) {
+                                        await cleanupTracks();
+                                        throw error;
+                                    }
+                                    if (deferredVideoDowngradeError === undefined)
+                                        deferredVideoDowngradeError =
+                                            error instanceof Error ? error : new Error(String(error));
+                                    remainingVideoCandidates = [];
+                                }
+                            }
+                            if (downgradedVideo) {
+                                await removeMediaFile(video);
+                                video = downgradedVideo.media;
+                                remainingVideoCandidates = downgradedVideo.remainingCandidates;
+                                output = await muxCurrent();
+                                continue;
+                            }
+                        }
+                    }
+                    const audioTrack = plan.audio;
+                    if (!audioTrack || !remainingAudioCandidates.length || audio.bytes <= 1) {
+                        await cleanupTracks();
+                        throw deferredVideoDowngradeError ?? new Error("合并后视频超过大小上限");
+                    }
+                    const nextAudioBudget = Math.min(
+                        audio.bytes - 1,
+                        settings.maxBytes - video.bytes - Math.max(1, excess),
+                    );
+                    if (nextAudioBudget >= 1) {
+                        progress("合并后超出大小上限，正在改用更小音轨");
+                        let downgradedAudio: AcquiredTrack | undefined;
+                        try {
+                            downgradedAudio = await acquireTrack(
+                                audioTrack,
+                                "audio",
+                                `${audioSlot}-downgrade-${++downgradeAttempt}`,
+                                nextAudioBudget,
+                                remainingAudioCandidates,
+                            );
+                        } catch (error) {
+                            if (
+                                signal.aborted ||
+                                !isMediaSizeLimitError(error) ||
+                                !remainingVideoCandidates.length ||
+                                nextAudioBudget >= audio.bytes - 1
+                            ) {
+                                await cleanupTracks();
+                                if (!signal.aborted && isMediaSizeLimitError(error))
+                                    throw deferredVideoDowngradeError ?? new Error("合并后视频超过大小上限");
+                                throw error;
+                            }
+                        }
+                        if (downgradedAudio) {
+                            await removeMediaFile(audio);
+                            audio = downgradedAudio.media;
+                            remainingAudioCandidates = downgradedAudio.remainingCandidates;
+                            output = await muxCurrent();
+                            continue;
+                        }
+                    }
+                    if (!remainingVideoCandidates.length || video.bytes <= 1) {
+                        await cleanupTracks();
+                        throw deferredVideoDowngradeError ?? new Error("合并后视频超过大小上限");
+                    }
+                    // Current video plus container overhead leaves too little room for
+                    // audio alone, or neither track alone absorbed the full excess; shrink
+                    // audio first and pair it with a strictly smaller video candidate.
+                    progress("合并后超出大小上限，正在同时改用更小音轨和视频");
+                    let downgradedAudio: AcquiredTrack;
+                    try {
+                        downgradedAudio = await acquireTrack(
+                            audioTrack,
+                            "audio",
+                            `${audioSlot}-downgrade-${++downgradeAttempt}`,
+                            audio.bytes - 1,
+                            remainingAudioCandidates,
+                        );
+                    } catch (error) {
+                        await cleanupTracks();
+                        if (!signal.aborted && isMediaSizeLimitError(error))
+                            throw new Error("合并后视频超过大小上限");
+                        throw error;
+                    }
+                    await removeMediaFile(audio);
+                    audio = downgradedAudio.media;
+                    remainingAudioCandidates = downgradedAudio.remainingCandidates;
+                    const combinedVideoBudget = Math.min(
+                        video.bytes - 1,
+                        settings.maxBytes - audio.bytes - 1,
+                    );
+                    if (combinedVideoBudget < 1) {
+                        await cleanupTracks();
+                        throw new Error("合并后视频超过大小上限");
+                    }
+                    let downgradedVideo: AcquiredTrack;
+                    try {
+                        downgradedVideo = await acquireTrack(
+                            plan.video,
+                            "video",
+                            `${videoSlot}-downgrade-${++downgradeAttempt}`,
+                            combinedVideoBudget,
+                            remainingVideoCandidates,
+                        );
+                    } catch (error) {
+                        await cleanupTracks();
+                        if (!signal.aborted && isMediaSizeLimitError(error))
+                            throw new Error("合并后视频超过大小上限");
+                        throw error;
+                    }
+                    await removeMediaFile(video);
+                    video = downgradedVideo.media;
+                    remainingVideoCandidates = downgradedVideo.remainingCandidates;
+                    output = await muxCurrent();
+                }
+                await cleanupTracks();
+                return output;
+            };
+            let output: DownloadedMedia;
+            try {
+                output = await acquireAndMux(0, 1);
+            } catch (error) {
+                if (platform !== "bilibili" || bilibiliFallbackUsed || !isRecoverableBilibiliMediaError(error))
+                    throw error;
+                bilibiliFallbackUsed = true;
+                progress("B站主节点拒绝媒体请求，正在切换备用镜像");
+                try {
+                    plan = await bilibiliVideoPlan(sourceUrl, signal, undefined, { maxBytes: settings.maxBytes });
+                    output = await acquireAndMux(2, 3);
+                } catch (fallbackError) {
+                    if (signal.aborted) throw fallbackError;
+                    const primarySummary = error instanceof Error ? error.message : String(error);
+                    const base = fallbackError instanceof Error ? fallbackError : new Error(String(fallbackError));
+                    throw withFailureDetail(base, `；主节点失败：${primarySummary}`);
+                }
             }
             if (output.bytes > settings.maxBytes)
                 throw new Error("合并后视频超过大小上限");
