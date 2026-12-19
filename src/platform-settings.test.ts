@@ -46,7 +46,7 @@ describe('local clipping platform settings',()=>{
         }
         f.view.dispose();
     });
-    it.each(['csdn','zhihu','douban','wechat','weibo','youtube','twitter','kuaishou','toutiao'] as const)('keeps %s features locked until login completes',async platform=>{
+    it.each(['csdn','zhihu','douban','weibo','youtube','twitter','kuaishou','toutiao'] as const)('keeps %s features locked until login completes',async platform=>{
         const f=fixture();f.options.profile.mockResolvedValue({state:'missing'});f.options.login.mockResolvedValue(false);
         const card=f.root.querySelector(`[data-platform="${platform}"]`)!;
         const name=card.querySelector('.clip2md-local-platform-header')!.textContent!;
@@ -55,6 +55,47 @@ describe('local clipping platform settings',()=>{
         expect(f.options.login).toHaveBeenCalledWith(platform);
         expect(controls.toggles.slice(header+1,header+1+FEATURES.filter(feature=>supportsFeature(platform,feature)).length).every(t=>t.disabled)).toBe(true);
         f.view.dispose();
+    });
+    it('enables WeChat public article capture without auto-prompting login or disabling on cancel/expire',async()=>{
+        const f=fixture();
+        const enableProperties=vi.fn(async()=>{});
+        Object.assign(f.options,{enableProperties});
+        f.options.profile.mockResolvedValue({state:'missing'});
+        f.options.login.mockResolvedValue(false);
+        const card=f.root.querySelector('[data-platform="wechat"]')!;
+        const headerIndex=controls.toggles.findIndex(t=>t.name==='微信公众号');
+        const features=controls.toggles.slice(headerIndex+1,headerIndex+1+FEATURES.filter(feature=>supportsFeature('wechat',feature)).length);
+        await controls.toggles[headerIndex].change!(true);await flush();
+        expect(f.options.login).not.toHaveBeenCalled();
+        expect(f.settings.platformEnabled.wechat).toBe(true);
+        expect(f.settings.platformConfigured.wechat).toBe(true);
+        expect(enableProperties).toHaveBeenCalledTimes(1);
+        expect(features.every(t=>!t.disabled&&t.value)).toBe(true);
+        expect(card.textContent).toContain('公开文章可直接采集');
+        [...card.querySelectorAll('button')].find(b=>b.textContent==='登录 / 重新登录')!.click();await flush();
+        expect(f.options.login).toHaveBeenCalledWith('wechat');
+        expect(f.settings.platformEnabled.wechat).toBe(true);
+        expect(features.every(t=>!t.disabled)).toBe(true);
+        f.view.expired('wechat');
+        expect(f.settings.platformEnabled.wechat).toBe(true);
+        expect(features.every(t=>!t.disabled)).toBe(true);
+        expect(card.textContent).toContain('公开文章仍可直接采集');
+        f.view.dispose();
+    });
+    it('explains market channel limitations for YouTube and X instead of claiming Chrome Cookie sync',()=>{
+        const root=document.createElement('div');document.body.appendChild(root);
+        const settings=normalizeSettings({platformEnabled:{youtube:false,twitter:false}});
+        const view=new PlatformSettingsView(root,{
+            settings,available:()=>true,scope:()=>'binding',browserCookieSync:false,
+            save:vi.fn(async()=>{}),platformChanged:vi.fn(),login:vi.fn(async()=>false),revoke:vi.fn(async()=>{}),profile:vi.fn(async()=>({state:'missing' as const})),
+        });
+        view.render();
+        const ytCard=root.querySelector('[data-platform="youtube"]')!;
+        const xCard=root.querySelector('[data-platform="twitter"]')!;
+        expect(ytCard.textContent).toContain('无法自动读取 Chrome 登录态');
+        expect(ytCard.textContent).toContain('导入 cookies.txt');
+        expect(xCard.textContent).toContain('无法自动读取 Chrome 登录态');
+        view.dispose();
     });
     it('allows public generic capture with no domain and never prompts on render',async()=>{
         const f=fixture({platformEnabled:{web:true}});await flush();

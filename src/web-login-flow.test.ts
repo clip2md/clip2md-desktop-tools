@@ -1,12 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-const ui = vi.hoisted(() => ({ modals: [] as Array<{ contentEl: HTMLElement; close(): void }>, profile: vi.fn() }));
+const ui = vi.hoisted(() => ({ modals: [] as Array<{ contentEl: HTMLElement; close(): void }>, profile: vi.fn(), notices: [] as string[] }));
 vi.mock('./account-profile', async original => ({ ...await original<typeof import('./account-profile')>(), readAccountProfile: ui.profile }));
 vi.mock('obsidian', async original => ({
     ...await original<typeof import('obsidian')>(),
+    Notice: class { constructor(message: string) { ui.notices.push(message); } },
     Modal: class {
         titleEl = Object.assign(document.createElement('h1'), { setText(text: string) { this.textContent = text; } });
-        contentEl = Object.assign(document.createElement('div'), { createEl(tag: string, options: {text: string}) { const el = document.createElement(tag); el.textContent = options.text; this.append(el); return el; } });
+        contentEl = Object.assign(document.createElement('div'), {
+            createEl(tag: string, options?: { text?: string; href?: string; attr?: Record<string, string> }) {
+                const el = document.createElement(tag);
+                if (options?.text) el.textContent = options.text;
+                if (options?.href) el.setAttribute('href', options.href);
+                for (const [k, v] of Object.entries(options?.attr || {})) el.setAttribute(k, v);
+                this.append(el);
+                return el;
+            },
+        });
         onClose = () => {};
         constructor() { ui.modals.push(this); }
         open() {}
@@ -44,7 +54,7 @@ function fixture() {
     ui.profile.mockImplementation(async()=>secret?{state:'authenticated',nickname:'example.com',sessionOnly:true}:{state:'missing'});
     return {instance,state,sessions,savePreferences,persist,drain,secret:()=>secret};
 }
-beforeEach(()=>{ui.modals=[];ui.profile.mockReset();});
+beforeEach(()=>{ui.modals=[];ui.notices=[];ui.profile.mockReset();});
 
 describe('generic login save and queue lifecycle',()=>{
     it('shares one login window and commits credentials/domain before resuming only that domain',async()=>{
@@ -165,4 +175,80 @@ it('does not close an existing Taobao challenge when only its old buyer cookies 
     ui.modals[0].contentEl.querySelector('button')!.click();await flush();
     await expect(pending).resolves.toMatchObject({state:'authenticated'});
   }finally{vi.clearAllTimers();vi.useRealTimers();}
+});
+
+describe('WeChat public article verification and market YouTube login',()=>{
+  it('never opens bare mp.weixin.qq.com/s/ when no concrete WeChat article exists',async()=>{
+    const f=fixture();
+    Object.assign(f.instance['bridge'],{listTasks:vi.fn(async()=>[])});
+    await expect(f.instance['login']('wechat')).resolves.toBe(false);
+    expect(f.sessions.login).not.toHaveBeenCalled();
+    expect(ui.notices.some(n=>n.includes('微信公众号公开文章无需预先登录'))).toBe(true);
+  });
+  it('opens a synced concrete WeChat article and saves verification with confirmed=true',async()=>{
+    const f=fixture();
+    const articleUrl='https://mp.weixin.qq.com/s/validArticleSlug123';
+    Object.assign(f.instance['bridge'],{listTasks:vi.fn(async()=>[context(9,articleUrl)])});
+    f.state.jobs[0].context.sourceUrl=articleUrl;
+    f.state.jobs[0].key=jobKey(f.state.jobs[0].context,'article');
+    ui.profile.mockResolvedValue({state:'authenticated',nickname:'mp.weixin.qq.com',sessionOnly:true});
+    const pending=f.instance['login']('wechat');await flush();
+    expect(f.sessions.login).toHaveBeenCalledWith('wechat',expect.any(Function),articleUrl);
+    ui.modals[0].contentEl.querySelector('button')!.click();await flush();
+    await expect(pending).resolves.toMatchObject({state:'authenticated',nickname:'mp.weixin.qq.com'});
+    expect(f.sessions.save).toHaveBeenCalledWith('wechat',expect.anything(),expect.anything(),true);
+    expect(f.state.jobs[0]).toMatchObject({status:'queued',authPrompted:true});
+  });
+  it('skips pre-flight requirePlatformLogin for public WeChat articles',async()=>{
+    const f=fixture();
+    await expect(f.instance['requirePlatformLogin']('https://mp.weixin.qq.com/s/validArticleSlug123',new AbortController().signal)).resolves.toBeUndefined();
+    expect(ui.profile).not.toHaveBeenCalled();
+  });
+  it('shows honest market guidance and imports Netscape cookies.txt for YouTube login',async()=>{
+    const f=fixture();
+    f.state.jobs[0].context.sourceUrl='https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    f.state.jobs[0].key=jobKey(f.state.jobs[0].context,'video');
+    const importCookies=vi.fn(async()=>({state:'authenticated' as const,nickname:'youtube.com',sessionOnly:true}));
+    Object.assign(f.sessions,{
+      hasBrowserCookieProvider:vi.fn(()=>false),
+      clearBrowserCookieCache:vi.fn(),
+      authorizedCookies:vi.fn(async()=>[]),
+      cookieLoginProfile:vi.fn(async()=>undefined),
+      importCookies,
+    });
+    const pending=f.instance['login']('youtube');await flush();
+    expect(ui.modals[0].contentEl.textContent).toContain('社区市场版受市场规则限制');
+    expect(ui.modals[0].contentEl.textContent).not.toContain('插件会读取本机 Chrome 的登录 Cookie');
+    expect(ui.modals[0].contentEl.querySelector('a')?.getAttribute('href')).toBe('https://clip2.md/guides/obsidian-local-clipping');
+    const fileInput=ui.modals[0].contentEl.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(fileInput).toBeTruthy();
+    const fakeFile={size:128,text:async()=>'#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSID\ttest-psid\n'};
+    Object.defineProperty(fileInput,'files',{value:[fakeFile],configurable:true});
+    fileInput.dispatchEvent(new Event('change'));
+    await flush();
+    await expect(pending).resolves.toMatchObject({state:'authenticated',nickname:'youtube.com'});
+    expect(importCookies).toHaveBeenCalledWith('youtube',[expect.objectContaining({domain:'.youtube.com',name:'__Secure-1PSID',httpOnly:true})],expect.anything());
+    expect(f.sessions.save).not.toHaveBeenCalled();
+    expect(f.state.jobs[0].status).toBe('queued');
+  });
+  it('clears browser cookie cache on manual save click for website YouTube login',async()=>{
+    const f=fixture();
+    const clearBrowserCookieCache=vi.fn();
+    const authorizedCookies=vi.fn(async()=>[{name:'SID',value:'fresh',domain:'.youtube.com',path:'/'}]);
+    const cookieLoginProfile=vi.fn(async()=>undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValue({state:'authenticated' as const,nickname:'youtube.com',sessionOnly:true});
+    Object.assign(f.sessions,{
+      hasBrowserCookieProvider:vi.fn(()=>true),
+      clearBrowserCookieCache,
+      authorizedCookies,
+      cookieLoginProfile,
+    });
+    const pending=f.instance['login']('youtube');await flush();
+    expect(ui.modals[0].contentEl.textContent).toContain('插件会读取本机 Chrome 的登录 Cookie');
+    ui.modals[0].contentEl.querySelector('button')!.click();await flush();
+    await expect(pending).resolves.toMatchObject({state:'authenticated',nickname:'youtube.com'});
+    expect(clearBrowserCookieCache).toHaveBeenCalledOnce();
+    expect(f.sessions.save).toHaveBeenCalledWith('youtube',expect.anything(),expect.anything(),true);
+  });
 });

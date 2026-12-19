@@ -130,9 +130,11 @@ const READ_LOCAL_STORAGE =
 const RESTORE_LOCAL_STORAGE = (values: Record<string, string>) =>
   `(() => { const values = ${JSON.stringify(values)}; let changed = false; for (const [key,value] of Object.entries(values)) if (localStorage.getItem(key) === null) { localStorage.setItem(key,value); changed = true; } if(changed) location.reload(); })()`;
 function oauthDomains(platform: LoginPlatform): string[] {
-  return platform === "twitter"
-    ? ["x.com", "twitter.com", "t.co", "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com"]
-    : loginDomains(platform);
+  if (platform === "twitter")
+    return ["x.com", "twitter.com", "t.co", "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com"];
+  if (platform === "youtube")
+    return [...loginDomains("youtube"), "googleapis.com", "gstatic.com", "googleusercontent.com"];
+  return loginDomains(platform);
 }
 function googleOAuthUrl(value: string): boolean {
   try {
@@ -216,6 +218,12 @@ export class SiteSessions {
   setWebDomains(domains: string[]): void { this.webDomains = [...domains]; }
   setBrowserCookieProvider(provider?: BrowserCookieProvider): void {
     this.browserCookieProvider = provider;
+    this.browserCookieCache = undefined;
+  }
+  hasBrowserCookieProvider(): boolean {
+    return !!this.browserCookieProvider;
+  }
+  clearBrowserCookieCache(): void {
     this.browserCookieCache = undefined;
   }
   targetFor(url: string): LoginPlatform { return loginFor(url, this.webDomains); }
@@ -438,13 +446,10 @@ export class SiteSessions {
     }
     return cookies.filter(c => !!this.cookieScopeUrl(platform, c));
   }
-  /**
-   * Detect the small set of first-party login cookies whose names and paired
-   * values are stable enough to confirm a browser login without scraping a
-   * nickname or treating analytics cookies as authorization.
-   */
-  async cookieLoginProfile(platform: LoginPlatform, win?: SiteWindow): Promise<Extract<AccountProfile, { state: "authenticated" }> | undefined> {
-    const cookies = await this.authorizedCookies(platform);
+  private cookieProfileFromList(
+    platform: LoginPlatform,
+    cookies: SiteCookie[],
+  ): Extract<AccountProfile, { state: "authenticated" }> | undefined {
     if (platform === 'taobao' && hasTaobaoLogin(cookies))
       return { state: 'authenticated', nickname: '淘宝/天猫', sessionOnly: true };
     const valid = (name: string) => cookies.some(cookie =>
@@ -477,6 +482,17 @@ export class SiteSessions {
       return { state: "authenticated", nickname: "podcasts.apple.com", sessionOnly: true };
     if (platform === "lizhi" && valid("lztacokefu"))
       return { state: "authenticated", nickname: "lizhi.fm", sessionOnly: true };
+    return undefined;
+  }
+  /**
+   * Detect the small set of first-party login cookies whose names and paired
+   * values are stable enough to confirm a browser login without scraping a
+   * nickname or treating analytics cookies as authorization.
+   */
+  async cookieLoginProfile(platform: LoginPlatform, win?: SiteWindow): Promise<Extract<AccountProfile, { state: "authenticated" }> | undefined> {
+    const cookies = await this.authorizedCookies(platform);
+    const cookieProfile = this.cookieProfileFromList(platform, cookies);
+    if (cookieProfile) return cookieProfile;
     if (platform === "lizhi" && win &&
         (await this.frameStorages(platform, win)).some(storageAuthenticatesLizhi))
       return { state: "authenticated", nickname: "lizhi.fm", sessionOnly: true };
@@ -595,7 +611,8 @@ export class SiteSessions {
     // Only pass the profile returned by readAccountProfile here; the generic
     // confirmed flag still cannot authorize an observed platform.
     const apiVerified = (platform === "wechat-channel" || platform==='zsxq') && !!verifiedProfile;
-    const authorized = apiVerified || (platform === 'taobao'
+    const cookieVerified = !observedAccount(platform) && platform !== 'taobao' && !!this.cookieProfileFromList(platform, validCookies);
+    const authorized = apiVerified || cookieVerified || (platform === 'taobao'
       ? confirmed && hasTaobaoLogin(validCookies)
       : platform === "lizhi"
       ? validCookies.some(cookie => cookie.name === "lztacokefu") ||
@@ -611,12 +628,77 @@ export class SiteSessions {
       );
     if (this.scope !== expectedScope) throw new Error("原站授权上下文已变化");
     signal?.throwIfAborted();
+    const persistedCookies = cookies.length > 200 ? this.prioritizeCookies(platform, cookies, 200) : cookies;
     const value = storages.length
-      ? JSON.stringify({ version: 3, cookies, storages })
-      : JSON.stringify(cookies);
+      ? JSON.stringify({ version: 3, cookies: persistedCookies, storages })
+      : JSON.stringify(persistedCookies);
     this.app.secretStorage.setSecret(secret, value);
     if (this.app.secretStorage.getSecret(secret) !== value)
       throw new Error("登录凭据保存失败");
+  }
+  private prioritizeCookies(platform: LoginPlatform, cookies: SiteCookie[], limit: number): SiteCookie[] {
+    const priority = new Set<string>(
+      platform === "youtube"
+        ? ["SID", "HSID", "SSID", "APISID", "SAPISID", "LOGIN_INFO", "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC", "PREF"]
+        : platform === "twitter"
+        ? ["auth_token", "ct0", "twid", "kdt"]
+        : AUTH_COOKIE_NAMES[platform] || [],
+    );
+    const deduped = new Map<string, SiteCookie>();
+    for (const cookie of cookies) {
+      const key = `${cookie.domain}\0${cookie.path || "/"}\0${cookie.name}`;
+      deduped.set(key, cookie);
+    }
+    const all = [...deduped.values()];
+    const primary = all.filter(cookie => priority.has(cookie.name));
+    const secondary = all.filter(cookie => !priority.has(cookie.name));
+    return [...primary, ...secondary].slice(0, limit);
+  }
+  /** Import user-selected first-party cookies (e.g. Netscape cookies.txt) into the isolated session. */
+  async importCookies(
+    platform: LoginPlatform,
+    rawCookies: SiteCookie[],
+    signal?: AbortSignal,
+  ): Promise<Extract<AccountProfile, { state: "authenticated" }>> {
+    signal?.throwIfAborted();
+    const expectedScope = this.scope;
+    if (!expectedScope) throw new Error("请先启用并绑定 Clip2MD 主插件");
+    const now = Date.now() / 1000;
+    const valid = rawCookies.filter(cookie =>
+      !!cookie.name &&
+      !!cookie.value &&
+      !!this.cookieScopeUrl(platform, cookie) &&
+      (!cookie.expirationDate || cookie.expirationDate > now),
+    );
+    const selected = this.prioritizeCookies(platform, valid, 200);
+    const profile = this.cookieProfileFromList(platform, selected);
+    if (!profile) {
+      throw new AuthorizationRequired(
+        platform === "youtube"
+          ? "未在导入文件中找到有效的 YouTube 登录 Cookie，请确认已在浏览器登录 YouTube 后导出 Netscape 格式 cookies.txt"
+          : platform === "twitter"
+          ? "未在导入文件中找到有效的 X 登录 Cookie（需要 auth_token 与 ct0），请确认已登录后导出 Netscape 格式 cookies.txt"
+          : "未在导入文件中找到有效的原站登录 Cookie",
+      );
+    }
+    const session = await this.session(platform);
+    for (const cookie of selected) {
+      const url = this.cookieScopeUrl(platform, cookie);
+      if (!url) continue;
+      try {
+        await session.cookies.set({ ...cookie, url });
+      } catch {
+        /* Ignore a cookie rejected by Chromium while preserving valid auth cookies. */
+      }
+    }
+    if (this.scope !== expectedScope) throw new Error("原站授权上下文已变化");
+    signal?.throwIfAborted();
+    const secret = this.secret(platform);
+    const value = JSON.stringify(selected);
+    this.app.secretStorage.setSecret(secret, value);
+    if (this.app.secretStorage.getSecret(secret) !== value)
+      throw new Error("登录凭据保存失败");
+    return profile;
   }
   async revoke(platform: LoginPlatform): Promise<void> {
     this.app.secretStorage.setSecret(this.secret(platform), "");
@@ -672,7 +754,7 @@ export class SiteSessions {
     }
     win.webContents.setWindowOpenHandler((details: { url?: string }) => {
       if (typeof details.url === "string" && (this.allowed(platform, details.url) || this.allowedOAuth(platform, details.url))) {
-        if (usesExternalGoogleOAuth(platform) && googleOAuthUrl(details.url)) openExternal(details.url);
+        if (usesExternalGoogleOAuth(platform) && this.hasBrowserCookieProvider() && googleOAuthUrl(details.url)) openExternal(details.url);
         else void win.loadURL(details.url);
       }
       return { action: "deny" };
@@ -687,7 +769,7 @@ export class SiteSessions {
       win.webContents.on(
         name,
         (event: { preventDefault(): void }, url: string) => {
-          if (usesExternalGoogleOAuth(platform) && googleOAuthUrl(url)) {
+          if (usesExternalGoogleOAuth(platform) && this.hasBrowserCookieProvider() && googleOAuthUrl(url)) {
             event.preventDefault();
             openExternal(url);
           } else if (!this.allowed(platform, url) && !this.allowedOAuth(platform, url)) event.preventDefault();

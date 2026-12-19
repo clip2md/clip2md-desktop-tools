@@ -186,6 +186,10 @@ export function supportsFeature(platform: PlatformName, feature: Feature): boole
 export function observedAccount(platform: LoginPlatform): boolean {
     return ['bilibili', 'douyin', 'xiaohongshu', 'zhihu', 'wechat-channel','zsxq'].includes(platform);
 }
+/** Public platforms whose articles can be captured without logging in first. */
+export function allowsPublicCapture(platform: PlatformName): platform is 'web' | 'wechat' {
+    return platform === 'web' || platform === 'wechat';
+}
 /** Validate externally edited settings before normalization can replace a user preference with defaults. */
 export function validPreferences(value: unknown): boolean {
     if (!value || typeof value !== "object" || Array.isArray(value))

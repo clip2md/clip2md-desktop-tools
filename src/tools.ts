@@ -132,8 +132,10 @@ export async function runTool(
 export function parseNetscapeCookies(raw: string): SiteCookie[] {
   const result: SiteCookie[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    if (!line || line.startsWith("#") || line.split("\t").length < 7) continue;
-    const [domain, includeSubdomains, cookiePath, secure, expiration, name, ...rest] = line.split("\t");
+    const httpOnly = line.startsWith("#HttpOnly_");
+    const normalized = httpOnly ? line.slice("#HttpOnly_".length) : line;
+    if (!normalized || normalized.startsWith("#") || normalized.split("\t").length < 7) continue;
+    const [domain, includeSubdomains, cookiePath, secure, expiration, name, ...rest] = normalized.split("\t");
     const value = rest.join("\t");
     if (!domain || !cookiePath || !name || /[\r\n;]/.test(`${domain}${cookiePath}${name}${value}`)) continue;
     const expiry = Number(expiration);
@@ -143,6 +145,7 @@ export function parseNetscapeCookies(raw: string): SiteCookie[] {
       name,
       value,
       secure: secure.toUpperCase() === "TRUE",
+      ...(httpOnly ? { httpOnly: true } : {}),
       ...(Number.isSafeInteger(expiry) && expiry > 0 ? { expirationDate: expiry } : {}),
       ...(includeSubdomains.toUpperCase() === "TRUE" && !domain.startsWith(".") ? { domain: `.${domain}` } : {}),
     });

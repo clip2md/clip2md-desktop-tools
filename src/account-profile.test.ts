@@ -28,6 +28,11 @@ describe('saved domain login inspection',()=>{
         const sessions={hasStoredAuthorization:()=>true,hasLocalStorageAuthorization:()=>true,authorizedCookies:async()=>[]};
         expect(await readAccountProfile(sessions as unknown as SiteSessions,'web:example.com',new AbortController().signal)).toEqual({state:'authenticated',nickname:'example.com',sessionOnly:true});
     });
+    it('does not open a bare WeChat article route when checking stored WeChat verification state',async()=>{
+        const sessions={hasStoredAuthorization:()=>true,hasLocalStorageAuthorization:()=>false,authorizedCookies:async()=>[{name:'rewardsn',value:'ok',domain:'mp.weixin.qq.com',path:'/'}],open:vi.fn()};
+        expect(await readAccountProfile(sessions as unknown as SiteSessions,'wechat',new AbortController().signal)).toEqual({state:'authenticated',nickname:'mp.weixin.qq.com',sessionOnly:true});
+        expect(sessions.open).not.toHaveBeenCalled();
+    });
     it('does not trust stale Yuanbao local storage without current first-party identity',async()=>{
         const loggedIn={hasStoredAuthorization:()=>true,hasLocalStorageAuthorization:()=>true,authorizedCookies:async()=>[]};
         expect(await readAccountProfile(loggedIn as unknown as SiteSessions,'wechat-channel',new AbortController().signal)).toEqual({state:'unknown'});

@@ -23,10 +23,17 @@ beforeEach(() => {
 });
 
 describe('body media template collection', () => {
-    it.each(['https://blog.csdn.net/a/article/details/1','https://www.zhihu.com/question/1','https://www.douban.com/note/1','https://mp.weixin.qq.com/s/a','https://weibo.com/u/a','https://www.youtube.com/watch?v=a','https://x.com/u/status/1','https://www.kuaishou.com/short-video/1','https://www.toutiao.com/article/1'])('requires login before collecting any fields from %s',async sourceUrl=>{
+    it.each(['https://blog.csdn.net/a/article/details/1','https://www.zhihu.com/question/1','https://www.douban.com/note/1','https://weibo.com/u/a','https://www.youtube.com/watch?v=a','https://x.com/u/status/1','https://www.kuaishou.com/short-video/1','https://www.toutiao.com/article/1'])('requires login before collecting any fields from %s',async sourceUrl=>{
         const p=fixture();profileMock.mockResolvedValue({state:'missing'});
         await expect(p['collectTemplateValues']({...context,sourceUrl},['local_author'],new AbortController().signal)).rejects.toThrow('完成原站登录');
         expect(collectMock).not.toHaveBeenCalled();
+    });
+    it('collects public WeChat article fields without pre-existing login',async()=>{
+        const p=fixture();
+        p.settings.platforms.wechat.metadata=true;
+        await p['collectTemplateValues']({...context,sourceUrl:'https://mp.weixin.qq.com/s/a'},['local_author'],new AbortController().signal);
+        expect(collectMock).toHaveBeenCalledWith(expect.objectContaining({sourceUrl:'https://mp.weixin.qq.com/s/a'}),'metadata',expect.anything(),expect.anything(),expect.anything(),expect.anything(),expect.anything());
+        expect(profileMock).not.toHaveBeenCalled();
     });
     it('collects public generic fields without a configured domain or login',async()=>{
         const p=fixture();

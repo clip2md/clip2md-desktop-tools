@@ -7,13 +7,17 @@ describe('browser cookie bridge', () => {
       '# Netscape HTTP Cookie File',
       '.youtube.com\tTRUE\t/\tTRUE\t1799999999\tSID\tsecret-value',
       'accounts.google.com\tFALSE\t/\tTRUE\t0\tHSID\tsecond-value',
+      '#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1799999999\t__Secure-1PSID\thttponly-value',
+      '#HttpOnly_.x.com\tTRUE\t/\tTRUE\t1799999999\tauth_token\tx-token',
       '.evil.example\tTRUE\t/\tFALSE\t0\tbad\tline;with-semicolon',
     ].join('\n'));
     expect(rows).toEqual([
       expect.objectContaining({ domain: '.youtube.com', name: 'SID', value: 'secret-value', secure: true }),
       expect.objectContaining({ domain: 'accounts.google.com', name: 'HSID', value: 'second-value' }),
+      expect.objectContaining({ domain: '.youtube.com', name: '__Secure-1PSID', value: 'httponly-value', secure: true, httpOnly: true }),
+      expect.objectContaining({ domain: '.x.com', name: 'auth_token', value: 'x-token', secure: true, httpOnly: true }),
     ]);
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(4);
   });
 });
 describe('video plan parsing', () => {

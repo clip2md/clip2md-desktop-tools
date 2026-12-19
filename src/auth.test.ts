@@ -434,8 +434,9 @@ describe("isolated native authorization", () => {
     expect(await f.sessions.cookieAuthFingerprint('weibo')).not.toBe(before);
     await f.sessions.close();
   });
-  it.each(['twitter', 'youtube'] as const)('routes %s Google OAuth out of the embedded login window', async platform => {
+  it.each(['twitter', 'youtube'] as const)('routes %s Google OAuth out of the embedded login window when browser Cookie sync is enabled', async platform => {
     const f = fixture(); await f.sessions.setScope('scope-a');
+    f.sessions.setBrowserCookieProvider(async () => []);
     const win = await f.sessions.login(platform);
     const handler = (win.webContents.setWindowOpenHandler as ReturnType<typeof vi.fn>).mock.calls[0][0] as (details: {url: string}) => {action: string};
     expect(handler({url:'https://accounts.google.com/o/oauth2/auth?client_id=x'})).toEqual({action:'deny'});
@@ -446,6 +447,59 @@ describe("isolated native authorization", () => {
     const evilEvent={preventDefault:vi.fn()};
     win.webContents.emit('will-navigate',evilEvent,'https://evil.example/oauth');
     expect(evilEvent.preventDefault).toHaveBeenCalled();
+    await f.sessions.close();
+  });
+  it.each(['twitter', 'youtube'] as const)('keeps %s Google OAuth inside the embedded window when browser Cookie sync is unavailable (market build)', async platform => {
+    const f = fixture(); await f.sessions.setScope('scope-a');
+    expect(f.sessions.hasBrowserCookieProvider()).toBe(false);
+    const win = await f.sessions.login(platform);
+    const handler = (win.webContents.setWindowOpenHandler as ReturnType<typeof vi.fn>).mock.calls[0][0] as (details: {url: string}) => {action: string};
+    expect(handler({url:'https://accounts.google.com/o/oauth2/auth?client_id=x'})).toEqual({action:'deny'});
+    expect(win.loadURL).toHaveBeenCalledWith('https://accounts.google.com/o/oauth2/auth?client_id=x');
+    const googleEvent={preventDefault:vi.fn()};
+    win.webContents.emit('will-navigate',googleEvent,'https://accounts.google.com/o/oauth2/auth?client_id=x');
+    expect(googleEvent.preventDefault).not.toHaveBeenCalled();
+    const evilEvent={preventDefault:vi.fn()};
+    win.webContents.emit('will-navigate',evilEvent,'https://evil.example/oauth');
+    expect(evilEvent.preventDefault).toHaveBeenCalled();
+    await f.sessions.close();
+  });
+  it('imports scoped YouTube and X cookies with auth priority and rejects missing auth cookies', async () => {
+    const f = fixture(); await f.sessions.setScope('scope-a');
+    await expect(f.sessions.importCookies('youtube', [
+      { name: 'VISITOR_INFO1_LIVE', value: 'guest', domain: '.youtube.com', path: '/' },
+      { name: 'SID', value: 'wrong-domain', domain: '.evil.example', path: '/' },
+    ])).rejects.toThrow('有效的 YouTube 登录 Cookie');
+    const filler = Array.from({ length: 220 }, (_, i) => ({
+      name: `PREF_${i}`, value: `v${i}`, domain: '.youtube.com', path: '/',
+    }));
+    const profile = await f.sessions.importCookies('youtube', [
+      ...filler,
+      { name: '__Secure-1PSID', value: 'psid-val', domain: '.youtube.com', path: '/', secure: true, httpOnly: true },
+      { name: 'SID', value: 'expired', domain: '.youtube.com', path: '/', expirationDate: 1 },
+    ]);
+    expect(profile).toEqual({ state: 'authenticated', nickname: 'youtube.com', sessionOnly: true });
+    expect(f.sessions.hasStoredAuthorization('youtube')).toBe(true);
+    const stored = JSON.parse([...f.secrets.values()][0]) as Array<{ name: string }>;
+    expect(stored.length).toBeLessThanOrEqual(200);
+    expect(stored.some(c => c.name === '__Secure-1PSID')).toBe(true);
+    expect(stored.some(c => c.name === 'SID')).toBe(false);
+    await expect(f.sessions.importCookies('twitter', [
+      { name: 'auth_token', value: 'only-one', domain: '.x.com', path: '/' },
+    ])).rejects.toThrow('auth_token 与 ct0');
+    const xProfile = await f.sessions.importCookies('twitter', [
+      { name: 'auth_token', value: 'tok', domain: '.x.com', path: '/', httpOnly: true, secure: true },
+      { name: 'ct0', value: 'csrf', domain: '.x.com', path: '/', secure: true },
+    ]);
+    expect(xProfile).toEqual({ state: 'authenticated', nickname: 'x.com', sessionOnly: true });
+    await f.sessions.close();
+  });
+  it('allows manual save for YouTube when valid auth cookies exist in the isolated window', async () => {
+    const f = fixture(); await f.sessions.setScope('scope-a');
+    const win = await f.sessions.login('youtube');
+    f.created[0].cookies.push({ name: '__Secure-1PSID', value: 'live-psid', domain: '.youtube.com', path: '/', secure: true, httpOnly: true });
+    await expect(f.sessions.save('youtube', undefined, win, false)).resolves.toBeUndefined();
+    expect(f.sessions.hasStoredAuthorization('youtube')).toBe(true);
     await f.sessions.close();
   });
   it('refreshes browser Cookie authorization promptly after an OAuth handoff', async () => {

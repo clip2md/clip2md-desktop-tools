@@ -8,7 +8,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { TOOL_LABELS, toolsRoot, agentRepairInstructions, type ToolId, type ToolStatus } from './tool-setup';
-import { runTool } from "./tools";
+import { checkTool, parseNetscapeCookies, runTool } from "./tools";
+import { isWechatArticle } from "./adapters/wechat-link";
 import { pendingUpdate } from "./update-gate";
 import { PersistentConfig, deviceId, record, directories, replaceStaged } from "./persistent-config";
 import { LocalLogger } from "./local-diagnostics";
@@ -24,7 +25,6 @@ import { setCredentialProvider } from "./adapters/network";
 import { collect, LocalMediaNoAudio } from "./collector";
 import { MaterialStore } from "./storage";
 import { enqueue, readQueueState, serializeQueueState, taskKey, pauseQueueForUpdate, queueBucket, queueCounts, clearFailedJobs, clearAllJobs, type Job, type QueueState, } from "./queue";
-import { checkTool } from "./tools";
 import { nowBeijingDateTime } from "./date-format";
 import { FavoriteImportModal } from './favorite-import-modal';
 const STATE_KEY = "clipmd-desktop-state-v1";
@@ -57,6 +57,14 @@ export async function assertPersistedCookieLogin<T extends AccountProfile>(
     inspect: () => Promise<AccountProfile>,
 ): Promise<AccountProfile> {
     return detected || inspect();
+}
+function isConcreteWechatArticle(value?: string): value is string {
+    if (!value || !isWechatArticle(value)) return false;
+    try {
+        const url = new URL(value);
+        if (/^\/s\/[A-Za-z0-9_-]+(?:\/|$)/.test(url.pathname)) return true;
+        return ["__biz", "mid", "idx"].every(key => !!url.searchParams.get(key));
+    } catch { return false; }
 }
 function isBilibiliOpusSource(value: string): boolean {
     try {
@@ -322,18 +330,20 @@ export default class DesktopTools extends Plugin {
         this.queuePaused = this.app.loadLocalStorage('clip2md-desktop-queue-paused-v1') === true;
         this.events = this.app.workspace;
         this.sessions = new SiteSessions(this.app);
-        this.sessions.setBrowserCookieProvider(async (platform, signal) => {
-            if (BUILD_CHANNEL !== "website" || (platform !== "youtube" && platform !== "twitter")) return [];
-            try {
-                const { readChromeCookies } = await import("./browser-cookies");
-                const cookies = await readChromeCookies(this.settings.ytdlp, signal);
-                this.logger?.log("auth.browser_cookies", { platform, count: cookies.length, available: cookies.length > 0 });
-                return cookies;
-            } catch (error) {
-                this.logger?.log("auth.browser_cookies_failed", { platform, code: error instanceof Error ? error.name : "unknown" }, "warn", undefined, error);
-                return [];
-            }
-        });
+        if (BUILD_CHANNEL === "website") {
+            this.sessions.setBrowserCookieProvider(async (platform, signal) => {
+                if (platform !== "youtube" && platform !== "twitter") return [];
+                try {
+                    const { readChromeCookies } = await import("./browser-cookies");
+                    const cookies = await readChromeCookies(this.settings.ytdlp, signal);
+                    this.logger?.log("auth.browser_cookies", { platform, count: cookies.length, available: cookies.length > 0 });
+                    return cookies;
+                } catch (error) {
+                    this.logger?.log("auth.browser_cookies_failed", { platform, code: error instanceof Error ? error.name : "unknown" }, "warn", undefined, error);
+                    return [];
+                }
+            });
+        }
         this.sessions.setWebDomains(this.settings.webDomains);
         this.store = new MaterialStore(this.app,()=>this.settings.materialFolder);
         try {
@@ -641,10 +651,10 @@ export default class DesktopTools extends Plugin {
     }
     private async requirePlatformLogin(sourceUrl:string,signal:AbortSignal):Promise<void> {
         const platform=loginFor(sourceUrl,this.settings.webDomains);
-        // Generic web pages are often public. Probe them anonymously and
-        // request authorization only if the rendered page is actually a
-        // login or access-challenge page.
-        if(platform.startsWith('web:'))return;
+        // Generic web pages and public WeChat articles do not require a
+        // pre-existing login. Probe them anonymously and request
+        // verification only if the rendered page actually challenges access.
+        if(platform.startsWith('web:') || platform === 'wechat')return;
         const localStorageAuthorized = typeof (this.sessions as unknown as { hasLocalStorageAuthorization?: unknown }).hasLocalStorageAuthorization === "function" &&
             this.sessions.hasLocalStorageAuthorization(platform);
         const checked = await (async()=>{
@@ -1002,7 +1012,7 @@ export default class DesktopTools extends Plugin {
         }
         let changed = false;
         for (const platform of platforms) {
-            if (platform === 'taobao' && this.state.jobs.some(job => job.status === 'waiting-auth' && job.context.bindingScope === this.scope && platformFor(job.context.sourceUrl) === 'taobao' && job.authPrompted)) continue;
+            if ((platform === 'taobao' || platform === 'wechat') && this.state.jobs.some(job => job.status === 'waiting-auth' && job.context.bindingScope === this.scope && platformFor(job.context.sourceUrl) === platform && job.authPrompted)) continue;
             if (platform.startsWith('web:')) {
                 // Legacy waiting jobs may only have failed the old domain-list
                 // prerequisite. Re-probe the page before opening a login window.
@@ -1172,7 +1182,7 @@ export default class DesktopTools extends Plugin {
             // login routes; opening a protected content URL can return JSON or
             // start the wrong consumer/broadcaster flow.
             const targetUrl = platform === "wechat" || platform === 'taobao' || platform.startsWith('web:') ? waiting?.context.sourceUrl : undefined;
-            if (platform === 'taobao' || platform.startsWith('web:')) {
+            if (platform === 'wechat' || platform === 'taobao' || platform.startsWith('web:')) {
                 for (const job of this.state.jobs)
                     if (['queued','waiting-auth'].includes(job.status) && job.context.bindingScope === this.scope && loginFor(job.context.sourceUrl, this.settings.webDomains) === platform)
                         job.authPrompted = true;
@@ -1186,7 +1196,7 @@ export default class DesktopTools extends Plugin {
         }
     }
     private disableQueuedPlatform(platform: LoginPlatform): void {
-        if (platform === 'taobao' || platform.startsWith('web:')) return;
+        if (platform === 'wechat' || platform === 'taobao' || platform.startsWith('web:')) return;
         const platformName = (platform.startsWith("web:") ? "web" : platform) as PlatformName;
         this.settings.platformEnabled[platformName] = false;
         for (const view of this.profileViews) view.expired(platform);
@@ -1456,7 +1466,7 @@ export default class DesktopTools extends Plugin {
                     void this.promptWaitingAuthJobs();
                 }
                 const generic = platform.startsWith('web:');
-                const suppressPrompt = generic || platform === 'taobao' ? job.authPrompted === true
+                const suppressPrompt = generic || platform === 'taobao' || platform === 'wechat' ? job.authPrompted === true
                     : (this.authRetrySuppressedUntil.get(platform) || 0) > Date.now();
                 if (job.status === "waiting-auth" && (generic || !this.authNotified.has(platform)) && !suppressPrompt) {
                     this.authNotified.add(platform);
@@ -1571,6 +1581,31 @@ export default class DesktopTools extends Plugin {
         let observer: LoginObserver | undefined;
         try {
             const expectedScope = this.scope;
+            let effectiveTargetUrl = targetUrl;
+            if (platform === "wechat" && !isConcreteWechatArticle(effectiveTargetUrl)) {
+                const waitingWechat = this.state?.jobs?.find(job =>
+                    job.status === "waiting-auth" &&
+                    job.context.bindingScope === expectedScope &&
+                    isConcreteWechatArticle(job.context.sourceUrl),
+                );
+                const knownWechat = waitingWechat || this.state?.jobs?.find(job =>
+                    job.context.bindingScope === expectedScope &&
+                    isConcreteWechatArticle(job.context.sourceUrl),
+                );
+                if (knownWechat) {
+                    effectiveTargetUrl = knownWechat.context.sourceUrl;
+                } else {
+                    const tasks = await this.bridge.listTasks?.().catch(() => []) || [];
+                    effectiveTargetUrl = tasks.find(task =>
+                        task.bindingScope === expectedScope &&
+                        isConcreteWechatArticle(task.sourceUrl),
+                    )?.sourceUrl;
+                }
+                if (!isConcreteWechatArticle(effectiveTargetUrl)) {
+                    new Notice("微信公众号公开文章无需预先登录，直接开启即可采集；如后续文章触发访问验证，插件会自动打开该文章页面供您确认。", 8000);
+                    return false;
+                }
+            }
             const win = await this.sessions.login(platform, async window => {
                 try {
                     // A login handoff can be requested after a source page is
@@ -1586,10 +1621,13 @@ export default class DesktopTools extends Plugin {
                         observer = await observeLogin(window, platform);
                 }
                 catch { this.logger?.log('auth.observe.unavailable', { platform:diagnosticPlatform }, 'warn'); }
-            }, targetUrl);
+            }, effectiveTargetUrl);
             this.logger?.log('auth.window.ready', { platform:diagnosticPlatform });
             const modal = new Modal(this.app);
             const autoObserve = this.shouldAutoObserveLogin(platform);
+            const browserCookieSync = typeof (this.sessions as unknown as { hasBrowserCookieProvider?: unknown }).hasBrowserCookieProvider === "function"
+                ? this.sessions.hasBrowserCookieProvider()
+                : BUILD_CHANNEL === "website";
             // A stored Cookie is restored into the isolated partition before
             // the challenge page opens. Require a changed stable auth Cookie
             // before treating the window as freshly authorized; otherwise the
@@ -1602,17 +1640,30 @@ export default class DesktopTools extends Plugin {
                 ? autoObserve
                     ? '请在原站首页点击登录，确认账号接口登录成功后自动保存。登录态仅保存在此设备，不上传云端。'
                     : '当前已保存本机登录态。请在原站完成访问验证或重新登录，确认可以访问目标内容后点击“检查并保存登录”；不会根据旧登录态自动关闭此窗口。登录态仅保存在此设备，不上传云端。'
+                : platform === 'wechat'
+                    ? '请在公众号文章窗口完成访问验证并确认可看到正文，再点击“我已登录，保存登录态”。验证状态仅保存在此设备，不上传云端。'
                 : platform === 'twitter' || platform === 'youtube'
-                    ? `${platform === 'twitter' ? 'X' : 'YouTube'} 的 Google 登录可能拒绝内置浏览器。请在 Chrome 完成登录后回到这里点击“我已登录，保存登录态”；插件会读取本机 Chrome 的登录 Cookie，仅保存在此设备。`
+                    ? browserCookieSync
+                        ? `${platform === 'twitter' ? 'X' : 'YouTube'} 的 Google 登录可能拒绝内置浏览器。请在 Chrome 完成登录后回到这里点击“我已登录，保存登录态”；插件会读取本机 Chrome 的登录 Cookie，仅保存在此设备。`
+                        : platform === 'youtube'
+                            ? '社区市场版受市场规则限制，无法自动读取本机 Chrome 的登录 Cookie。请直接在当前窗口尝试登录；若 Google 拒绝内置浏览器，可点击下方“导入 cookies.txt”导入本机导出的 Netscape 格式 Cookie（仅保存在此设备，不上传云端），或改用 Clip2MD 官网直装版。'
+                            : '社区市场版无法自动读取本机 Chrome 的登录 Cookie。请在当前窗口直接使用 X 账号密码登录；若需使用 Google 登录，可点击下方“导入 cookies.txt”导入本机导出的 Netscape 格式 Cookie（仅保存在此设备，不上传云端），或改用 Clip2MD 官网直装版。'
                 : ['csdn', 'zhihu', 'douban', 'weibo'].includes(platform)
                     ? '请在原站窗口完成登录。检测到有效登录 Cookie 后会自动保存并关闭窗口；如果原站没有返回可验证状态，也可以点击“我已登录，保存登录态”。登录态仅保存在此设备，不上传云端。'
                     : '请在原站窗口完成登录并确认可以访问目标内容，再点击“我已登录，保存登录态”。本站按域名保存 Cookie 与本地存储，不将普通访客状态自动判定为登录。登录态仅保存在此设备，不上传云端.'  });
+            if ((platform === 'youtube' || platform === 'twitter') && !browserCookieSync) {
+                const guideLink = modal.contentEl.createEl("a", {
+                    text: "查看 Clip2MD 官网直装版安装指南",
+                    href: "https://clip2.md/guides/obsidian-local-clipping",
+                });
+                guideLink.href = "https://clip2.md/guides/obsidian-local-clipping";
+            }
             return await new Promise<AccountProfile | false>(resolve => {
                 const controller = new AbortController();
                 let saved: LoggedInProfile | false = false, saving = false, closed = false;
                 let cookieTimer: number | undefined;
                 let cookieCheck = 0;
-                const save = async (detected?: LoggedInProfile) => {
+                const save = async (detected?: LoggedInProfile, alreadyPersisted = false) => {
                     if (saving || saved || closed) return;
                     saving = true;
                     const generic = platform.startsWith('web:');
@@ -1622,13 +1673,28 @@ export default class DesktopTools extends Plugin {
                     try {
                         if (!this.alive || !this.manuallyEnabled || this.scope !== expectedScope) throw new Error('主插件绑定或启用状态已变化，请重新授权');
                         if (generic) rollbackAuthorization = this.sessions.authorizationCheckpoint(platform);
-                        if (platform === 'twitter' || platform === 'youtube') await this.sessions.authorizedCookies(platform, controller.signal);
+                        if (!alreadyPersisted && (platform === 'twitter' || platform === 'youtube')) {
+                            if (!detected && typeof (this.sessions as unknown as { clearBrowserCookieCache?: unknown }).clearBrowserCookieCache === "function")
+                                this.sessions.clearBrowserCookieCache();
+                            if (typeof (this.sessions as unknown as { authorizedCookies?: unknown }).authorizedCookies === "function")
+                                await this.sessions.authorizedCookies(platform, controller.signal);
+                        }
+                        const resolvedDetected = detected || (
+                            !alreadyPersisted &&
+                            !observedAccount(platform) &&
+                            platform !== 'taobao' &&
+                            platform !== 'wechat' &&
+                            !generic &&
+                            typeof (this.sessions as unknown as { cookieLoginProfile?: unknown }).cookieLoginProfile === "function"
+                                ? await this.sessions.cookieLoginProfile(platform, win).catch(() => undefined)
+                                : undefined
+                        );
                         // Only a stable first-party login cookie or the user's
                         // explicit generic-site confirmation may authorize a
                         // non-observed platform. This is also the path used by
                         // Weibo's SUB/SUBP polling, so waiting jobs can resume.
-                        if(!observedAccount(platform)) {
-                            const confirmed = !!detected || platform === 'lizhi' || platform === 'taobao' || platform.startsWith('web:');
+                        if (!alreadyPersisted && !observedAccount(platform)) {
+                            const confirmed = !!resolvedDetected || platform === 'wechat' || platform === 'lizhi' || platform === 'taobao' || platform.startsWith('web:');
                             await this.sessions.save(platform, controller.signal, win, confirmed);
                         }
                         // Cookie polling has already confirmed a stable
@@ -1640,13 +1706,13 @@ export default class DesktopTools extends Plugin {
                         // authorization state is determined by the verified
                         // Cookie, not by a best-effort page nickname.
                         const profile = await assertPersistedCookieLogin(
-                            detected,
+                            resolvedDetected,
                             () => readAccountProfile(this.sessions, platform, controller.signal),
                         );
                         controller.signal.throwIfAborted();
                         if (profile.state !== 'authenticated') throw new Error('尚未确认原站登录，请在首页完成登录后重试');
                         if (this.scope !== expectedScope) throw new Error('主插件绑定已变化，请重新授权');
-                        if(observedAccount(platform) || platform === 'lizhi')await this.sessions.save(
+                        if (!alreadyPersisted && (observedAccount(platform) || platform === 'lizhi')) await this.sessions.save(
                             platform,
                             controller.signal,
                             win,
@@ -1668,10 +1734,10 @@ export default class DesktopTools extends Plugin {
                             if (job.status === "waiting-auth" && job.context.bindingScope === this.scope && loginFor(job.context.sourceUrl,this.settings.webDomains) === platform) {
                                 resumedJobs.push(job);
                                 job.status = "queued";
-                                if (generic || platform === 'taobao') job.authPrompted = true;
+                                if (generic || platform === 'taobao' || platform === 'wechat') job.authPrompted = true;
                             }
                         this.persist(); saved = profile;
-                        this.logger?.log('auth.saved', { platform:diagnosticPlatform, source: detected ? 'network' : 'manual-check' });
+                        this.logger?.log('auth.saved', { platform:diagnosticPlatform, source: alreadyPersisted ? 'cookie-import' : resolvedDetected ? 'network' : 'manual-check' });
                         modal.close(); this.drain();
                     } catch (error) {
                         if (generic && this.scope === expectedScope) {
@@ -1689,7 +1755,36 @@ export default class DesktopTools extends Plugin {
                         }
                     } finally { saving = false; }
                 };
-                new Setting(modal.contentEl).addButton(button => button.setButtonText(observedAccount(platform)?'检查并保存登录':'我已登录，保存登录态').onClick(() => { void save(); }));
+                const actions = new Setting(modal.contentEl).addButton(button => button.setButtonText(observedAccount(platform)?'检查并保存登录':'我已登录，保存登录态').onClick(() => { void save(); }));
+                if ((platform === 'youtube' || platform === 'twitter') && typeof (this.sessions as unknown as { importCookies?: unknown }).importCookies === "function") {
+                    const fileInput = modal.contentEl.createEl("input", {
+                        text: "",
+                        attr: { type: "file", accept: ".txt,text/plain", "aria-label": "导入 cookies.txt" },
+                    });
+                    fileInput.type = "file";
+                    fileInput.accept = ".txt,text/plain";
+                    fileInput.hidden = true;
+                    fileInput.addEventListener("change", () => {
+                        const file = fileInput.files?.[0];
+                        fileInput.value = "";
+                        if (!file || closed || saving || saved) return;
+                        void (async () => {
+                            try {
+                                if (file.size > 5 * 1024 * 1024)
+                                    throw new Error("Cookie 文件超过 5 MiB，请仅导出对应站点或标准 Netscape cookies.txt");
+                                const parsed = parseNetscapeCookies(await file.text());
+                                const imported = await this.sessions.importCookies(platform, parsed, controller.signal);
+                                await save(imported, true);
+                            } catch (error) {
+                                if (!controller.signal.aborted && !closed) {
+                                    this.logger?.log("auth.cookie_import.failed", { platform: diagnosticPlatform }, "warn", undefined, error);
+                                    new Notice(error instanceof Error ? error.message : "导入 cookies.txt 失败，请检查文件格式");
+                                }
+                            }
+                        })();
+                    });
+                    actions.addButton(button => button.setButtonText("导入 cookies.txt").onClick(() => fileInput.click()));
+                }
                 const windowClosed = () => modal.close();
                 win.on('closed', windowClosed);
                 modal.onClose = () => {
@@ -1942,6 +2037,9 @@ export default class DesktopTools extends Plugin {
             settings:this.settings,
             available:()=>this.alive && this.manuallyEnabled && !!this.bridge && !!this.scope,
             scope:()=>this.scope,
+            browserCookieSync:typeof (this.sessions as unknown as { hasBrowserCookieProvider?: unknown }).hasBrowserCookieProvider === "function"
+                ? this.sessions.hasBrowserCookieProvider()
+                : BUILD_CHANNEL === "website",
             save:()=>this.savePreferences({ refreshViews: true, excludeContainer: container }),
             enableProperties:async()=>{await this.bridge?.enableSourceProperties?.();},
             platformChanged:(platform,enabled)=>{

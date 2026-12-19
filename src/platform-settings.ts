@@ -1,12 +1,14 @@
 import { Notice, Setting } from 'obsidian';
+import { BUILD_CHANNEL } from './build-channel';
 import { LOCAL_PLATFORM_LABELS, type FavoritePlatform } from './companion-protocol';
-import { FEATURES, PLATFORMS, platformFor, normalizeWebDomain, supportsFeature, type DesktopSettings, type LoginPlatform, type PlatformName } from './config';
+import { FEATURES, PLATFORMS, allowsPublicCapture, platformFor, normalizeWebDomain, supportsFeature, type DesktopSettings, type LoginPlatform, type PlatformName } from './config';
 import type { AccountProfile } from './account-profile';
 const labels={metadata:'补充来源属性',article:'正文图文',video:'视频／音频',comments:'评论',subtitles:'字幕与本地转写',images:'封面／原图',files:'文件附件'};
 interface Options {
     settings:DesktopSettings;
     available:()=>boolean;
     scope:()=>string;
+    browserCookieSync?:boolean;
     save:()=>Promise<void>;
     enableProperties?:()=>Promise<void>;
     platformChanged:(platform:PlatformName,enabled:boolean)=>void;
@@ -35,8 +37,11 @@ export class PlatformSettingsView {
         row.setText(text);
         row.dataset.state=state;
     }
+    private hasBrowserCookieSync():boolean {
+        return this.options.browserCookieSync ?? BUILD_CHANNEL === 'website';
+    }
     private canUse(platform:PlatformName):boolean {
-        const authenticated = platform === 'web'
+        const authenticated = allowsPublicCapture(platform)
             ? true
             : this.authenticated.has(platform);
         return this.alive && this.options.available() && this.options.settings.platformEnabled[platform] && authenticated;
@@ -87,7 +92,13 @@ export class PlatformSettingsView {
             const row=new Setting(card).setName(LOCAL_PLATFORM_LABELS[platform]);
             row.settingEl.classList.add('clip2md-local-platform-header');
             card.insertBefore(row.settingEl,optionsDetails);
-            const platformStatus=card.createEl('p',{text:enabled?(platform==='web'?'公开页面可直接采集':'登录状态检查中…'):'未启用',cls:'clip2md-local-platform-status',attr:{'aria-live':'polite'}});
+            const platformStatus=card.createEl('p',{
+                text:enabled
+                    ? (platform==='web' ? '公开页面可直接采集' : platform==='wechat' ? '公开文章可直接采集；遇访问验证时再弹窗确认' : '登录状态检查中…')
+                    : '未启用',
+                cls:'clip2md-local-platform-status',
+                attr:{'aria-live':'polite'},
+            });
             card.insertBefore(platformStatus,optionsDetails);
             row.addToggle(toggle=>{
                 this.platformControls.set(platform,state=>{
@@ -101,20 +112,22 @@ export class PlatformSettingsView {
                 const beforeFlags={...this.options.settings.platforms[platform]};
                 const beforeConfigured=this.options.settings.platformConfigured[platform];
                 this.options.settings.platformEnabled[platform]=value;
-                if(platform==='web'&&value&&!beforeConfigured&&!Object.values(beforeFlags).some(Boolean)){
-                    Object.assign(this.options.settings.platforms.web,{metadata:true,article:true,images:true});
-                    this.options.settings.platformConfigured.web=true;
+                if(allowsPublicCapture(platform)&&value&&!beforeConfigured&&!Object.values(beforeFlags).some(Boolean)){
+                    for(const feature of FEATURES)
+                        if(supportsFeature(platform,feature)) this.options.settings.platforms[platform][feature]=true;
+                    this.options.settings.platformConfigured[platform]=true;
                 }
-                try{if(platform==='web'&&value&&this.options.settings.platforms.web.metadata)await this.options.enableProperties?.();await this.options.save();}
+                try{if(allowsPublicCapture(platform)&&value&&this.options.settings.platforms[platform].metadata)await this.options.enableProperties?.();await this.options.save();}
                 catch{this.options.settings.platformEnabled[platform]=before;Object.assign(this.options.settings.platforms[platform],beforeFlags);this.options.settings.platformConfigured[platform]=beforeConfigured;this.withSync(()=>toggle.setValue(before));return;}
                 panel.hidden=!value||!this.options.available();
                 const keys:LoginPlatform[]=platform==='web'?this.options.settings.webDomains.map(domain=>`web:${domain}` as const):[platform];
                 for(const key of keys) {
-                    if(value){this.expanded.add(key);void this.refresh(key,true);}
+                    if(value){this.expanded.add(key);void this.refresh(key,!allowsPublicCapture(platform));}
                     else {this.expanded.delete(key);this.controllers.get(key)?.abort();this.authenticated.delete(key);this.loginAttempts.delete(key);}
                 }
                 if(!value){platformStatus.setText('未启用');delete platformStatus.dataset.state;}
                 else if(platform==='web'){platformStatus.setText('公开页面可直接采集');delete platformStatus.dataset.state;}
+                else if(platform==='wechat'){platformStatus.setText('公开文章可直接采集；遇访问验证时再弹窗确认');delete platformStatus.dataset.state;}
                 this.options.platformChanged(platform,value);
                 optionsDetails.hidden=!value||!this.options.available();
                 // Keep feature controls in sync with the default metadata selection.
@@ -122,7 +135,16 @@ export class PlatformSettingsView {
             });});
             const featureUpdates:Array<()=>void>=[];
             this.featureUpdates.set(platform,featureUpdates);
-            panel.createEl('p',{text:platform==='web'?'使用 Defuddle 保存正文图文及基础信息；公开页面无需登录。':'登录后才能启用采集能力；开启来源属性时会同步更新笔记属性模板。',cls:'setting-item-description clip2md-local-feature-guide'});
+            const featureGuide = platform==='web'
+                ? '使用 Defuddle 保存正文图文及基础信息；公开页面无需登录。'
+                : platform==='wechat'
+                ? '公开文章无需登录即可直接采集；仅在遇到访问验证时打开原文页面确认。'
+                : platform==='youtube' && !this.hasBrowserCookieSync()
+                ? '社区市场版受市场规则限制无法自动读取 Chrome 登录态；登录时请在窗口完成登录、导入 cookies.txt，或改用官网直装版。'
+                : platform==='twitter' && !this.hasBrowserCookieSync()
+                ? '社区市场版无法自动读取 Chrome 登录态；请在窗口使用 X 账号密码登录、导入 cookies.txt，或改用官网直装版。'
+                : '登录后才能启用采集能力；开启来源属性时会同步更新笔记属性模板。';
+            panel.createEl('p',{text:featureGuide,cls:'setting-item-description clip2md-local-feature-guide'});
             for(const feature of FEATURES) {
                 if(!supportsFeature(platform,feature))continue;
                 const setting=new Setting(panel).setName(platform==='web'&&feature==='metadata'?'基础来源属性':platform==='web'&&feature==='images'?'正文图片':labels[feature]);
@@ -169,7 +191,7 @@ export class PlatformSettingsView {
                     .addButton(button=>button.setButtonText('撤销授权').setDisabled(!this.options.available()).onClick(()=>{
                         this.controllers.get(p)?.abort();
                         this.authenticated.delete(p);this.loginAttempts.delete(p);this.updateFeatures(p);
-                        void this.options.revoke(p).then(()=>{if(this.alive)this.setStatus(p,p.startsWith('web:')?'未保存登录态；公开页面仍可直接剪藏。':'已撤销授权，请重新登录。功能已锁定。','expired');}).catch(()=>{if(this.alive)this.setStatus(p,'撤销失败，请重试。功能已锁定。','error');});
+                        void this.options.revoke(p).then(()=>{if(this.alive)this.setStatus(p,p.startsWith('web:')?'未保存登录态；公开页面仍可直接剪藏。':p==='wechat'?'已清除本机验证状态；公开文章仍可直接采集。':'已撤销授权，请重新登录。功能已锁定。','expired');}).catch(()=>{if(this.alive)this.setStatus(p,p==='wechat'?'清除验证状态失败，请重试；公开文章仍可直接采集。':'撤销失败，请重试。功能已锁定。','error');});
                     }));
             if(platform==='web')new Setting(accountPanel).addButton(button=>button.setButtonText('移除此域名').setDisabled(!this.options.available()).onClick(()=>{void (async()=>{
                     const before=[...this.options.settings.webDomains];
@@ -177,7 +199,7 @@ export class PlatformSettingsView {
                     try{await this.options.save();await this.options.revoke(p);this.authenticated.delete(p);if(this.alive)this.rerender();}
                     catch{this.options.settings.webDomains=before;new Notice('移除失败，请重试');}
                 })();}));
-                if(enabled)void this.refresh(p,true);
+                if(enabled)void this.refresh(p,!allowsPublicCapture(platform));
             }
         }
     }
@@ -203,7 +225,7 @@ export class PlatformSettingsView {
         if(scope!==this.options.scope()){this.authenticated.delete(platform);this.updateFeatures(platform);return;}
         if(!this.canUse(base))return;
         const label=platform.startsWith('web:')?platform.slice(4):LOCAL_PLATFORM_LABELS[base];
-        this.setStatus(platform,platform.startsWith('web:')?`${label} · 已保存本机登录态`:profile.sessionOnly?`${label} · 已登录：${profile.nickname}（本机登录态）`:`已登录：${profile.nickname}`,'authenticated');
+        this.setStatus(platform,platform.startsWith('web:')?`${label} · 已保存本机登录态`:platform==='wechat'?'公开文章可直接采集 · 已保存本机验证状态':profile.sessionOnly?`${label} · 已登录：${profile.nickname}（本机登录态）`:`已登录：${profile.nickname}`,'authenticated');
         this.updateFeatures(platform);
     }
     private async login(platform:LoginPlatform):Promise<void> {
@@ -217,13 +239,13 @@ export class PlatformSettingsView {
             if(!this.alive||this.loginAttempts.get(platform)!==attempt||scope!==this.options.scope()||!this.options.available()||!this.expanded.has(platform))return;
             if(typeof saved==='object'&&saved.state==='authenticated')await this.unlock(platform,saved);
             else if(saved===true){this.loginAttempts.delete(platform);await this.refresh(platform);}
-            else { this.setStatus(platform,platform.startsWith('web:')?'登录尚未完成；公开页面仍可直接剪藏。':'登录尚未完成，平台已关闭','missing'); await this.disablePlatform(platform); }
-        }catch{if(this.alive&&scope===this.options.scope()&&this.loginAttempts.get(platform)===attempt){this.setStatus(platform,platform.startsWith('web:')?'登录态保存失败，请重试。':'登录尚未完成，平台已关闭','error');await this.disablePlatform(platform);}}
+            else { this.setStatus(platform,platform.startsWith('web:')?'登录尚未完成；公开页面仍可直接剪藏。':platform==='wechat'?'公开文章可直接采集；遇访问验证时再弹窗确认':'登录尚未完成，平台已关闭','missing'); await this.disablePlatform(platform); }
+        }catch{if(this.alive&&scope===this.options.scope()&&this.loginAttempts.get(platform)===attempt){this.setStatus(platform,platform.startsWith('web:')?'登录态保存失败，请重试。':platform==='wechat'?'验证状态保存失败；公开文章仍可直接采集。':'登录尚未完成，平台已关闭','error');await this.disablePlatform(platform);}}
         finally{if(this.loginAttempts.get(platform)===attempt)this.loginAttempts.delete(platform);}
     }
     private async disablePlatform(platform:LoginPlatform):Promise<void> {
         const base=this.base(platform);
-        if(base==='web')return;
+        if(allowsPublicCapture(base))return;
         if(!this.options.settings.platformEnabled[base])return;
         this.options.settings.platformEnabled[base]=false;
         this.authenticated.delete(platform);this.expanded.delete(platform);this.controllers.get(platform)?.abort();
@@ -234,12 +256,14 @@ export class PlatformSettingsView {
     async refresh(platform:LoginPlatform,promptLogin=false):Promise<void> {
         if(!this.alive || !this.options.available() || !this.expanded.has(platform))return;
         if(this.loginAttempts.has(platform)&&!promptLogin)return;
+        const base=this.base(platform);
         this.authenticated.delete(platform);this.updateFeatures(platform);
         this.controllers.get(platform)?.abort();
         const controller=new AbortController();this.controllers.set(platform,controller);
         const scope=this.options.scope(),row=this.accountRows.get(platform);
-        this.setStatus(platform,'正在检查登录状态…','checking');
-        const timeout=window.setTimeout(()=>{if(this.alive&&row?.isConnected&&this.controllers.get(platform)===controller)this.setStatus(platform,'检查超时，请刷新状态或重新登录','error');controller.abort();},15000);
+        this.setStatus(platform,platform==='wechat'?'公开文章可直接采集；正在检查验证状态…':'正在检查登录状态…','checking');
+        const timeoutMs=platform==='youtube'?60000:15000;
+        const timeout=window.setTimeout(()=>{if(this.alive&&row?.isConnected&&this.controllers.get(platform)===controller)this.setStatus(platform,platform==='wechat'?'公开文章可直接采集；验证状态检查超时':'检查超时，请刷新状态或重新登录','error');controller.abort();},timeoutMs);
         try {
             const profile=await this.options.profile(platform,controller.signal);
             if(!this.alive||!row?.isConnected||controller.signal.aborted||scope!==this.options.scope()||!this.options.available())return;
@@ -248,16 +272,20 @@ export class PlatformSettingsView {
                 else await this.unlock(platform,profile);
             }
             else {
-                this.setStatus(platform,profile.state==='expired'?'需要重新登录':profile.state==='missing'?'未保存登录态':'登录状态暂不可用',profile.state==='expired'?'expired':profile.state==='missing'?'missing':'error');
-                if(!platform.startsWith('web:')&&promptLogin&&(profile.state==='missing'||profile.state==='expired'))void this.login(platform);
+                const statusText = platform==='wechat'
+                    ? (profile.state==='expired'?'本机验证状态已失效；公开文章仍可直接采集。':profile.state==='missing'?'公开文章可直接采集；遇访问验证时再弹窗确认':'公开文章可直接采集；验证状态暂不可用')
+                    : (profile.state==='expired'?'需要重新登录':profile.state==='missing'?'未保存登录态':'登录状态暂不可用');
+                this.setStatus(platform,statusText,profile.state==='expired'?'expired':profile.state==='missing'?'missing':'error');
+                if(!allowsPublicCapture(base)&&promptLogin&&(profile.state==='missing'||profile.state==='expired'))void this.login(platform);
             }
-        } catch {if(this.alive&&!controller.signal.aborted&&row?.isConnected&&scope===this.options.scope())this.setStatus(platform,'登录状态暂不可用，请刷新或重新登录','error');}
+        } catch {if(this.alive&&!controller.signal.aborted&&row?.isConnected&&scope===this.options.scope())this.setStatus(platform,platform==='wechat'?'公开文章可直接采集；验证状态暂不可用':'登录状态暂不可用，请刷新或重新登录','error');}
         finally{window.clearTimeout(timeout);if(this.controllers.get(platform)===controller)this.controllers.delete(platform);}
     }
     expired(platform:LoginPlatform):void {
         this.controllers.get(platform)?.abort();this.authenticated.delete(platform);
         const base=this.base(platform);
         if(base==='web'){this.updateFeatures(platform);this.setStatus(platform,'需要重新登录；公开页面仍可直接剪藏。','expired');return;}
+        if(base==='wechat'){this.updateFeatures(platform);this.setStatus(platform,'部分文章触发访问验证；公开文章仍可直接采集。','expired');return;}
         if(this.options.settings.platformEnabled[base]){
             this.options.settings.platformEnabled[base]=false;
             this.platformControls.get(base)?.(false);

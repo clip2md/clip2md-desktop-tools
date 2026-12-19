@@ -95,13 +95,13 @@ function cookieNickname(platform:LoginPlatform,cookies:Awaited<ReturnType<SiteSe
     return nickname(raw);
 }
 async function renderedNickname(sessions:SiteSessions, platform:LoginPlatform, signal:AbortSignal):Promise<string> {
+    const selector=genericNicknameSelectors[platform]||'';
+    if (!selector) return '';
     const win=await sessions.open(platform,false);
     try {
         signal.throwIfAborted();
         await win.loadURL(genericProfilePage(platform));
         signal.throwIfAborted();
-        const selector=genericNicknameSelectors[platform]||'';
-        if (!selector) return '';
         const value=await (win.webContents as ProfileWebContents).executeJavaScript(`(() => {
             const selectors=${JSON.stringify(selector)};
             for (const el of document.querySelectorAll(selectors)) {
@@ -135,6 +135,7 @@ export async function readAccountProfile(sessions:SiteSessions,platform:LoginPla
                     : validCookies.length > 0 || sessions.hasLocalStorageAuthorization(platform);
         if (!((stored || platform === 'youtube' || platform === 'twitter') && valid)) return {state:stored?'expired':'missing'};
         if (platform.startsWith('web:')) return {state:'authenticated',nickname:platform.slice(4),sessionOnly:true};
+        if (platform === 'wechat') return {state:'authenticated',nickname:'mp.weixin.qq.com',sessionOnly:true};
         const name=cookieNickname(platform,validCookies)
             || (typeof (sessions as unknown as {open?:unknown}).open === 'function'
                 ? await renderedNickname(sessions,platform,signal) : '');
