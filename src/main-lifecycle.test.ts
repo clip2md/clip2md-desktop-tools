@@ -5,7 +5,9 @@ vi.mock('./collector',async importOriginal=>({
  collect:mocks.collect,
 }));
 import DesktopTools, {assertPersistedCookieLogin, commentsNeedAuthorization} from './main';
-import {BRIDGE_EVENTS} from './companion-protocol';
+import {BRIDGE_EVENTS, type TaskContext} from './companion-protocol';
+import {jobOutcome, jobStateLabel} from './queue';
+import {MaterialStore} from './storage';
 describe('companion unload',()=>{
     it('does not advertise availability when a cancelled worker finishes after unload',()=>{
         const instance=new DesktopTools();const trigger=vi.fn();Object.assign(instance,{events:{trigger}});
@@ -324,5 +326,230 @@ describe('Knowledge Planet partial resource queue',()=>{
   mocks.collect.mockResolvedValueOnce({properties:{},assets:['资料/成功.pdf','资料/文件2.pdf'],body:'全部附件'});
   await instance['runQueue']();
   expect(mocks.collect).toHaveBeenCalledTimes(2);expect(mocks.collect.mock.calls[1][7]).toContain('资料/成功.pdf');expect(job.status).toBe('complete');expect(job.saved?.failures).toBeUndefined();
+ });
+});
+
+describe('queue scheduling, disk reconciliation, bidirectional links and outcomes',()=>{
+ it('runs a ready job immediately instead of starving behind an earlier job in retry backoff',async()=>{
+  const instance=new DesktopTools(),scope='2'.repeat(64);
+  const deferredContext:TaskContext={bindingScope:scope,taskId:201,sourceUrl:'https://www.bilibili.com/video/BV1234567890',contentVersion:'1',notePath:'Notes/201.md',daily:false};
+  const readyContext:TaskContext={bindingScope:scope,taskId:202,sourceUrl:'https://www.xiaohongshu.com/explore/65f0a1b2c3d4e5f60718293a',contentVersion:'1',notePath:'Notes/202.md',daily:false};
+  const deferredJob={key:'job-a',context:deferredContext,feature:'video' as const,status:'queued' as const,message:'待重试',attempts:1,retryCount:1,nextAttemptAt:Date.now()+60_000};
+  const readyJob={key:'job-b',context:readyContext,feature:'article' as const,status:'queued' as const,message:'等待处理',attempts:0,retryCount:0};
+  const resolveTask=vi.fn(async(taskId:number)=>taskId===202?readyContext:deferredContext);
+  const applyMetadata=vi.fn(async()=>({status:'applied' as const,preserved:[]}));
+  Object.assign(instance,{
+   alive:true,manuallyEnabled:true,scope,generation:0,active:null,templateWork:null,running:null,retryTimer:null,
+   bridge:{resolveTask,applyMetadata},
+   settings:normalizeSettings({}),
+   state:{version:1,jobs:[deferredJob,readyJob],properties:{}},
+   persist:vi.fn(),logger:{log:vi.fn()},updateStatus:vi.fn(),requirePlatformLogin:vi.fn(async()=>{}),
+   store:{localFile:vi.fn(async()=>'/vault/article.md'),manifest:vi.fn(async(paths:string[])=>paths.map(path=>({path,sha256:'a'.repeat(64)}))),supplement:vi.fn(async()=> 'Notes/_local/202/202-本地资料.md')},
+   sessions:{},
+  });
+  mocks.collect.mockReset();
+  mocks.collect.mockResolvedValueOnce({properties:{author:'小红书作者'},assets:['Notes/_local/202/202-article-aaaaaaaaaaaaaaaa.md'],body:'正文'});
+  try {
+   instance['drain']();
+   expect(instance['running']).not.toBeNull();
+   await instance['running'];
+   expect(mocks.collect).toHaveBeenCalledTimes(1);
+   expect(mocks.collect.mock.calls[0][0].taskId).toBe(202);
+   expect(readyJob.status).toBe('complete');
+   expect(deferredJob.status).toBe('queued');
+   expect(deferredJob.nextAttemptAt).toBeGreaterThan(Date.now());
+   expect(instance['retryTimer']).not.toBeNull();
+  } finally {
+   if(instance['retryTimer']!==null){window.clearTimeout(instance['retryTimer']);instance['retryTimer']=null;}
+  }
+ });
+
+ it('reconciles an already-saved MP4 on disk into local_media and main-note assets',async()=>{
+  const instance=new DesktopTools(),scope='3'.repeat(64);
+  const context:TaskContext={bindingScope:scope,taskId:301,sourceUrl:'https://www.douyin.com/video/7698659081447329050',contentVersion:'1',notePath:'Notes/301.md',daily:false};
+  const diskVideo='Notes/_local/301/301-video-0123456789abcdef.mp4';
+  const zeroByteTemp='Notes/_local/301/301-video-empty.mp4';
+  const supplementFile='Notes/_local/301/301-本地资料.md';
+  const vaultApp={
+   vault:{
+    getFiles:()=>[
+     {path:diskVideo,stat:{size:1024}},
+     {path:zeroByteTemp,stat:{size:0}},
+     {path:supplementFile,stat:{size:200}},
+     {path:'Notes/_local/999/999-video-other.mp4',stat:{size:2048}},
+    ],
+    getAbstractFileByPath:()=>null,
+   },
+  };
+  const realStore=new MaterialStore(vaultApp as never);
+  const job={key:'reconcile-meta',context,feature:'metadata' as const,status:'queued' as const,message:'等待',attempts:0};
+  const applyMetadata=vi.fn(async()=>({status:'applied' as const,preserved:[]}));
+  Object.assign(instance,{
+   alive:true,manuallyEnabled:true,scope,generation:0,
+   bridge:{resolveTask:vi.fn(async()=>context),applyMetadata},
+   settings:normalizeSettings({}),
+   state:{version:1,jobs:[job],properties:{}},
+   persist:vi.fn(),logger:{log:vi.fn()},updateStatus:vi.fn(),requirePlatformLogin:vi.fn(async()=>{}),
+   store:{
+    listTaskAssets:(c:TaskContext)=>realStore.listTaskAssets(c),
+    localFile:vi.fn(async()=>'/vault/asset'),
+    manifest:vi.fn(async(paths:string[])=>paths.map(path=>({path,sha256:'a'.repeat(64)}))),
+    supplement:vi.fn(async()=>supplementFile),
+   },
+   sessions:{},
+  });
+  mocks.collect.mockReset();
+  mocks.collect.mockResolvedValueOnce({properties:{author:'视频作者'},assets:[],body:'author: "视频作者"'});
+  await instance['runQueue']();
+  expect(job.status).toBe('complete');
+  expect(applyMetadata).toHaveBeenCalledWith(expect.objectContaining({
+   properties:expect.objectContaining({
+    assets:expect.arrayContaining([diskVideo,supplementFile]),
+   }),
+   localValues:expect.objectContaining({
+    local_assets:expect.arrayContaining([diskVideo,supplementFile]),
+    local_media:[diskVideo],
+   }),
+  }));
+  const appliedCall=applyMetadata.mock.calls[0][0];
+  expect(appliedCall.properties.assets).not.toContain(zeroByteTemp);
+  expect(appliedCall.properties.assets).not.toContain('Notes/_local/999/999-video-other.mp4');
+ });
+
+ it('writes companion source_note and local_source_note to main note while omitting source_note from companion frontmatter',async()=>{
+  const instance=new DesktopTools(),scope='4'.repeat(64);
+  const context:TaskContext={bindingScope:scope,taskId:401,sourceUrl:'https://www.bilibili.com/video/BV17x411w7KC/',contentVersion:'1',notePath:'Notes/401.md',daily:false};
+  const files=new Map<string,string>([['Notes/401.md','# Main Note']]);
+  const folders=new Set<string>(['Notes']);
+  const frontmatters=new Map<string,Record<string,unknown>>();
+  const makeFile=(p:string)=>({path:p});
+  const fakeApp={
+   vault:{
+    getAbstractFileByPath:(p:string)=>files.has(p)?makeFile(p):folders.has(p)?{path:p,children:[]}:null,
+    getFileByPath:(p:string)=>files.has(p)?makeFile(p):null,
+    getMarkdownFiles:()=>[...files.keys()].filter(p=>p.endsWith('.md')).map(makeFile),
+    getFiles:()=>[...files.keys()].map(p=>({path:p,stat:{size:files.get(p)!.length}})),
+    createFolder:vi.fn(async(p:string)=>{folders.add(p);}),
+    create:vi.fn(async(p:string,content:string)=>{files.set(p,content);}),
+    process:vi.fn(async(file:{path:string},fn:(current:string)=>string)=>{
+     const next=fn(files.get(file.path) || '');
+     files.set(file.path,next);
+     return next;
+    }),
+    adapter:{stat:vi.fn(async()=>null)},
+   },
+   fileManager:{
+    generateMarkdownLink:vi.fn((file:{path:string})=>`[[${file.path.replace(/\.md$/,'')}]]`),
+    processFrontMatter:vi.fn(async(file:{path:string},fn:(fm:Record<string,unknown>)=>void)=>{
+     const fm=frontmatters.get(file.path) || {};
+     fn(fm);
+     frontmatters.set(file.path,fm);
+    }),
+   },
+  };
+  const realStore=new MaterialStore(fakeApp as never);
+  const firstJob={key:'fr02-meta',context,feature:'metadata' as const,status:'queued' as const,message:'等待',attempts:0};
+  const secondJob={key:'fr02-article',context,feature:'article' as const,status:'queued' as const,message:'等待',attempts:0};
+  const applyMetadata=vi.fn(async()=>({status:'applied' as const,preserved:[]}));
+  Object.assign(instance,{
+   alive:true,manuallyEnabled:true,scope,generation:0,
+   bridge:{resolveTask:vi.fn(async()=>context),applyMetadata},
+   settings:normalizeSettings({}),
+   state:{version:1,jobs:[firstJob,secondJob],properties:{}},
+   persist:vi.fn(),logger:{log:vi.fn()},updateStatus:vi.fn(),requirePlatformLogin:vi.fn(async()=>{}),
+   store:{
+    listTaskAssets:(c:TaskContext)=>realStore.listTaskAssets(c),
+    localFile:vi.fn(async()=>'/vault/asset'),
+    manifest:vi.fn(async(paths:string[])=>paths.map(path=>({path,sha256:'a'.repeat(64)}))),
+    supplement:(...args:Parameters<MaterialStore['supplement']>)=>realStore.supplement(...args),
+   },
+   sessions:{},
+  });
+  mocks.collect.mockReset();
+  mocks.collect
+   .mockResolvedValueOnce({properties:{author:'UP主',source_note:'[[Notes/_local/401/401-本地资料|本地资料]]'},assets:[],body:'author: "UP主"'})
+   .mockResolvedValueOnce({properties:{source_title:'视频标题',source_note:'[[Notes/_local/401/401-本地资料|本地资料]]'},assets:[],body:'正文内容'});
+  await instance['runQueue']();
+  const expectedLink='[[Notes/_local/401/401-本地资料|本地资料]]';
+  expect(applyMetadata).toHaveBeenCalledTimes(2);
+  for(const [request] of applyMetadata.mock.calls){
+   expect(request.properties.source_note).toBe(expectedLink);
+   expect(request.localValues?.local_source_note).toBe(expectedLink);
+  }
+  const companionPath='Notes/_local/401/401-本地资料.md';
+  const companionContent=files.get(companionPath)!;
+  expect(companionContent).toContain('主笔记：[[Notes/401]]');
+  const companionFrontmatter=companionContent.match(/^---\n([\s\S]*?)\n---/)?.[1] || '';
+  expect(companionFrontmatter).toContain('作者: UP主');
+  expect(companionFrontmatter).not.toContain('本地资料');
+  expect(companionFrontmatter).not.toContain('source_note');
+  const updatedFrontmatter=frontmatters.get(companionPath) || {};
+  expect(updatedFrontmatter['来源标题']).toBe('视频标题');
+  expect(updatedFrontmatter['本地资料']).toBeUndefined();
+  expect(updatedFrontmatter['source_note']).toBeUndefined();
+ });
+
+ it('reports skipped and saved-unlinked outcomes accurately instead of generic saved message',async()=>{
+  const scope='5'.repeat(64);
+  const context:TaskContext={bindingScope:scope,taskId:501,sourceUrl:'https://www.douyin.com/note/7698659081447329050',contentVersion:'1',notePath:'Notes/501.md',daily:false};
+  const makeInstance=(job:Record<string,unknown>,applyResult:{status:'applied'|'deferred'|'stale';preserved:string[]})=>{
+   const instance=new DesktopTools();
+   Object.assign(instance,{
+    alive:true,manuallyEnabled:true,scope,generation:0,
+    bridge:{resolveTask:vi.fn(async()=>context),applyMetadata:vi.fn(async()=>applyResult)},
+    settings:normalizeSettings({}),
+    state:{version:1,jobs:[job],properties:{}},
+    persist:vi.fn(),logger:{log:vi.fn()},updateStatus:vi.fn(),requirePlatformLogin:vi.fn(async()=>{}),
+    store:{localFile:vi.fn(async()=>'/vault/asset'),manifest:vi.fn(async(paths:string[])=>paths.map(path=>({path,sha256:'a'.repeat(64)}))),supplement:vi.fn(async()=> 'Notes/_local/501/501-本地资料.md')},
+    sessions:{},
+   });
+   return instance;
+  };
+
+  // Skipped feature must NOT report "素材与关联已保存".
+  const skippedJob={key:'fr03-skipped',context,feature:'video' as const,status:'queued' as const,outcome:undefined as unknown,saved:undefined as unknown,message:'等待',attempts:0};
+  mocks.collect.mockReset();
+  mocks.collect.mockResolvedValueOnce({
+   properties:{},
+   assets:[],
+   body:'> 抖音图文作品不含视频，已跳过视频采集。',
+   skipped:true,
+   skipReason:'抖音图文作品不含视频，已跳过视频采集。',
+  });
+  await makeInstance(skippedJob,{status:'applied',preserved:[]})['runQueue']();
+  expect(skippedJob.status).toBe('complete');
+  expect(skippedJob.outcome).toBe('skipped');
+  expect(skippedJob.message).toBe('抖音图文作品不含视频，已跳过视频采集。');
+  expect(skippedJob.message).not.toBe('素材与关联已保存');
+  expect(jobOutcome(skippedJob as never)).toBe('skipped');
+  expect(jobStateLabel(skippedJob as never)).toBe('已跳过');
+
+  // Saved assets whose link properties were preserved on the main note report saved-unlinked.
+  const preservedUnlinkedJob={key:'fr03-preserved',context,feature:'images' as const,status:'queued' as const,outcome:undefined as unknown,saved:undefined as unknown,message:'等待',attempts:0};
+  mocks.collect.mockResolvedValueOnce({
+   properties:{},
+   assets:['Notes/_local/501/501-image-aaaaaaaaaaaaaaaa.webp'],
+   body:'![原图](/Notes/_local/501/501-image-aaaaaaaaaaaaaaaa.webp)',
+  });
+  await makeInstance(preservedUnlinkedJob,{status:'applied',preserved:['assets']})['runQueue']();
+  expect(preservedUnlinkedJob.status).toBe('complete');
+  expect(preservedUnlinkedJob.outcome).toBe('saved-unlinked');
+  expect(preservedUnlinkedJob.message).not.toBe('素材与关联已保存');
+  expect(preservedUnlinkedJob.message).toContain('未覆盖');
+  expect(jobOutcome(preservedUnlinkedJob as never)).toBe('saved-unlinked');
+  expect(jobStateLabel(preservedUnlinkedJob as never)).toBe('已保存未关联');
+
+  // Deferred writeback leaves job waiting-write with saved-unlinked outcome.
+  const deferredWriteJob={key:'fr03-deferred',context,feature:'images' as const,status:'queued' as const,outcome:undefined as unknown,saved:undefined as unknown,message:'等待',attempts:0};
+  mocks.collect.mockResolvedValueOnce({
+   properties:{},
+   assets:['Notes/_local/501/501-image-aaaaaaaaaaaaaaaa.webp'],
+   body:'![原图](/Notes/_local/501/501-image-aaaaaaaaaaaaaaaa.webp)',
+  });
+  await makeInstance(deferredWriteJob,{status:'deferred',preserved:[]})['runQueue']();
+  expect(deferredWriteJob.status).toBe('waiting-write');
+  expect(deferredWriteJob.outcome).toBe('saved-unlinked');
+  expect(jobOutcome(deferredWriteJob as never)).toBe('saved-unlinked');
+  expect(jobStateLabel(deferredWriteJob as never)).toBe('已保存未关联');
  });
 });

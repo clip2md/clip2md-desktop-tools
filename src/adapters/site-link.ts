@@ -38,7 +38,12 @@ const readers: SiteReaders = {
 };
 export function isBilibiliShortHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
-  return host === "b23.tv" || host === "bili2233.cn";
+  return (
+    host === "b23.tv" ||
+    host.endsWith(".b23.tv") ||
+    host === "bili2233.cn" ||
+    host.endsWith(".bili2233.cn")
+  );
 }
 /** Rank official UPOS mirror CDNs first and flaky PCDN hosts last without discarding any URL. */
 export function bilibiliMediaPriority(value: string): number {
@@ -165,6 +170,10 @@ export async function bilibiliLink(
       throw new Error("未取得B站指定分P");
     const title = typeof view.title === "string" ? view.title.trim() : "";
     if (!title) throw new Error("未取得B站原始标题");
+    const rawCover = publicUrl(view.pic, url);
+    const cover = rawCover
+      ? rawCover.replace(/^http:\/\//i, "https://")
+      : undefined;
     const content: ExtractedContent = {
       title: page > 1 && segment?.part ? `${title} - ${segment.part}` : title,
       source_title: title,
@@ -183,6 +192,7 @@ export async function bilibiliLink(
       author:
         typeof view.owner?.name === "string" ? view.owner.name : undefined,
       source_description: typeof view.desc === "string" ? view.desc : undefined,
+      ...(cover ? { image_urls: [cover] } : {}),
       tags: [],
       duration_seconds:
         typeof segment?.duration === "number" &&
@@ -870,6 +880,29 @@ export async function resolveSiteLink(
     const content = await feishu(url, signal);
     signal.throwIfAborted();
     if (content) return { content };
+  }
+  if (isBilibiliShortHost(new URL(url).hostname) && io.resolve) {
+    let resolved: string | undefined;
+    try {
+      resolved = await io.resolve(url, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        error instanceof Error &&
+        /公网|来源链接或重定向无效/.test(error.message)
+      )
+        throw error;
+      // Fall back to io.page when header-only redirect resolution is unavailable.
+    }
+    if (resolved) {
+      assertArticleSource(resolved);
+      if (localSite(resolved) !== "bilibili")
+        throw new Error("站点分享链接跳转到其他来源，未提取正文");
+      if (!isBilibiliShortHost(new URL(resolved).hostname))
+        return /^\/opus\/[A-Za-z0-9]+(?:\/|$)/.test(new URL(resolved).pathname)
+          ? bilibiliOpusLink(resolved, signal, io, includeMetrics)
+          : bilibiliLink(resolved, signal, io, includeMetrics);
+    }
   }
   if (localSite(url) === "bilibili" && !isBilibiliShortHost(new URL(url).hostname))
     return /^\/opus\/[A-Za-z0-9]+(?:\/|$)/.test(new URL(url).pathname)

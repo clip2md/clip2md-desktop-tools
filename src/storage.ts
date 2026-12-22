@@ -46,6 +46,66 @@ export async function ensureFolders(app: App, target: string): Promise<void> {
 }
 export class MaterialStore {
     constructor(private readonly app: App, private readonly configuredFolder:()=>string=()=> '') { }
+    listTaskAssets(context: TaskContext): string[] {
+        const vault = this.app?.vault as unknown as {
+            getFiles?: () => Array<{ path?: string; stat?: { size?: number } }>;
+            getAbstractFileByPath?: (
+                target: string,
+            ) => { children?: Array<{ path?: string; stat?: { size?: number }; children?: unknown }> } | null;
+        } | undefined;
+        if (!vault) return [];
+        const dirs: string[] = [];
+        try {
+            dirs.push(taskDirectory(context, this.configuredFolder()));
+        } catch { /* degrade safely when vault path or configured folder is unavailable */ }
+        try {
+            const reviewDir = reviewTaskDirectory(context, context.commentFolder ?? "");
+            if (reviewDir && !dirs.includes(reviewDir)) dirs.push(reviewDir);
+        } catch { /* degrade safely */ }
+        if (!dirs.length) return [];
+        const candidates: Array<{ path?: string; stat?: { size?: number } }> = [];
+        if (typeof vault.getFiles === "function") {
+            try {
+                const files = vault.getFiles();
+                if (Array.isArray(files)) candidates.push(...files);
+            } catch { /* ignore */ }
+        }
+        if (typeof vault.getAbstractFileByPath === "function") {
+            for (const dir of dirs) {
+                try {
+                    const entry = vault.getAbstractFileByPath(dir);
+                    if (entry && Array.isArray(entry.children)) {
+                        for (const child of entry.children) {
+                            if (child && !Array.isArray(child.children))
+                                candidates.push(child);
+                        }
+                    }
+                } catch { /* ignore */ }
+            }
+        }
+        const zeroByte = new Set<string>();
+        const found = new Set<string>();
+        for (const file of candidates) {
+            const filePath = file?.path;
+            if (typeof filePath !== "string" || !filePath) continue;
+            if (file.stat?.size === 0) {
+                zeroByte.add(filePath);
+                found.delete(filePath);
+                continue;
+            }
+            if (zeroByte.has(filePath) || filePath.endsWith("-本地资料.md")) continue;
+            if (
+                dirs.some(
+                    (dir) =>
+                        filePath.startsWith(`${dir}/${context.taskId}-`) &&
+                        !filePath.slice(dir.length + 1).includes("/"),
+                )
+            ) {
+                found.add(filePath);
+            }
+        }
+        return [...found].sort();
+    }
     async cleanupCache(): Promise<void> {
         if (!(this.app.vault.adapter instanceof FileSystemAdapter))
             return;
@@ -212,7 +272,11 @@ export class MaterialStore {
                 clip2md_parent_binding: context.bindingScope,
                 clip2md_parent_task: context.taskId,
                 source_url: context.sourceUrl,
-                ...Object.fromEntries(Object.entries(properties).map(([k, v]) => [LOCAL_PROPERTY_NAMES[k as LocalField], v])),
+                ...Object.fromEntries(
+                    Object.entries(properties)
+                        .filter(([k]) => k !== "source_note")
+                        .map(([k, v]) => [LOCAL_PROPERTY_NAMES[k as LocalField], v]),
+                ),
             });
             const link = this.app.fileManager.generateMarkdownLink(this.app.vault.getFileByPath(context.notePath)!, target);
             await this.app.vault.create(target, `---\n${header}---\n\n主笔记：${link}\n\n${block}\n`);
@@ -241,6 +305,7 @@ export class MaterialStore {
         });
         await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
             for (const [key, value] of Object.entries(properties)) {
+                if (key === "source_note") continue;
                 const name = LOCAL_PROPERTY_NAMES[key as LocalField];
                 const legacy = "clip2md_local_" + key;
                 const current=frontmatter[name]??frontmatter[legacy];

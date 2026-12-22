@@ -14,9 +14,24 @@ export type JobStatus =
   | "failed"
   | "cancelled"
   | "complete";
+export type JobOutcome =
+  | "collected"
+  | "skipped"
+  | "saved-unlinked"
+  | "retrying"
+  | "failed";
+const JOB_OUTCOMES: readonly JobOutcome[] = [
+  "collected",
+  "skipped",
+  "saved-unlinked",
+  "retrying",
+  "failed",
+];
 export type QueueBucket = "in-progress" | "failed" | "complete";
 export interface SavedMaterial {
   failures?: string[];
+  skipped?: boolean;
+  skipReason?: string;
   properties: LocalProperties;
   assets: string[];
   files: Array<{ path: string; sha256: string }>;
@@ -28,6 +43,7 @@ export interface Job {
   context: TaskContext;
   feature: Feature;
   status: JobStatus;
+  outcome?: JobOutcome;
   message: string;
   attempts: number;
   retryCount?: number;
@@ -49,6 +65,41 @@ export function serializeQueueState(state: QueueState): string {
   if (new TextEncoder().encode(serialized).byteLength > MAX_QUEUE_SERIALIZED_BYTES)
     throw new Error("本机素材队列过大，请清理完成记录或素材后重试");
   return serialized;
+}
+/** Derive the granular user-facing outcome of a queue job. */
+export function jobOutcome(
+  job: Pick<Job, "status" | "outcome" | "saved" | "retryCount" | "nextAttemptAt">,
+  now = Date.now(),
+): JobOutcome | undefined {
+  if (job.status === "complete") {
+    if (job.outcome === "saved-unlinked") return "saved-unlinked";
+    if (job.saved?.skipped || job.outcome === "skipped") return "skipped";
+    return "collected";
+  }
+  if (job.status === "waiting-write") return "saved-unlinked";
+  if (job.status === "queued") {
+    if ((job.retryCount || 0) > 0 || (job.nextAttemptAt || 0) > now)
+      return "retrying";
+    return undefined;
+  }
+  if (job.status === "failed") return "failed";
+  return undefined;
+}
+/** Render a concise Chinese status label distinguishing collected, skipped, unlinked, retrying and failed jobs. */
+export function jobStateLabel(
+  job: Pick<Job, "status" | "outcome" | "saved" | "retryCount" | "nextAttemptAt">,
+  now = Date.now(),
+): string {
+  const outcome = jobOutcome(job, now);
+  if (outcome === "collected") return "已采集";
+  if (outcome === "skipped") return "已跳过";
+  if (outcome === "saved-unlinked") return "已保存未关联";
+  if (outcome === "retrying") return "待重试";
+  if (outcome === "failed") return "失败";
+  if (job.status === "running") return "采集中";
+  if (job.status === "waiting-auth") return "等待授权";
+  if (job.status === "cancelled") return "已停止";
+  return "排队中";
 }
 /** Maps every persisted job to exactly one user-facing queue group. */
 export function queueBucket(job: Pick<Job, "status">): QueueBucket {
@@ -106,7 +157,10 @@ export function readQueueState(value: unknown): QueueState {
       (j) =>
         j &&
         (!j.saved ||
-          ((j.saved.failures === undefined || (Array.isArray(j.saved.failures) && j.saved.failures.length<=1000 && j.saved.failures.every(value=>typeof value==='string'))) && validateProperties(j.saved.properties) &&
+          ((j.saved.failures === undefined || (Array.isArray(j.saved.failures) && j.saved.failures.length<=1000 && j.saved.failures.every(value=>typeof value==='string'))) &&
+            (j.saved.skipped === undefined || typeof j.saved.skipped === "boolean") &&
+            (j.saved.skipReason === undefined || (typeof j.saved.skipReason === "string" && j.saved.skipReason.length <= 512)) &&
+            validateProperties(j.saved.properties) &&
             Array.isArray(j.saved.assets) &&
             j.saved.assets.every(
               (p) =>
@@ -134,6 +188,7 @@ export function readQueueState(value: unknown): QueueState {
           "cancelled",
           "complete",
         ].includes(j.status) &&
+        (j.outcome === undefined || JOB_OUTCOMES.includes(j.outcome)) &&
         typeof j.message === "string" &&
         Number.isSafeInteger(j.attempts) &&
         j.attempts >= 0 &&
@@ -190,6 +245,7 @@ export function enqueue(
     if (manual) delete existing.authPrompted;
     existing.context = { ...context };
     existing.status = "queued";
+    delete existing.outcome;
     existing.message = "等待处理";
     existing.retryCount = manual ? 0 : existing.retryCount || 0;
     delete existing.nextAttemptAt;

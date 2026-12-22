@@ -1,6 +1,15 @@
 import { withAbort } from './async';
 import { SiteSessions, AuthorizationRequired, type SiteWindow } from './auth';
 import { favoriteIdentity, type FavoritePlatform } from './companion-protocol';
+import {
+    attachConsoleCapture,
+    buildRendererScript,
+    executeRendererScript,
+    isTransientRendererError,
+    RendererScriptError,
+    unwrapRendererResult,
+    type RendererWebContents,
+} from './renderer-script';
 
 export interface FavoriteItem {
     platform: FavoritePlatform;
@@ -118,91 +127,84 @@ export function favoriteEndpoint(platform: FavoritePlatform, value: string, self
 async function delay(ms: number, signal: AbortSignal): Promise<void> {
     await withAbort(new Promise<void>(resolve => window.setTimeout(resolve, ms)), signal);
 }
-/** Invoked in an owned first-party renderer. No cookies or page response text cross to the UI. */
-async function requestJson(url: string): Promise<unknown> {
-    // This function executes in a first-party renderer, where the site session signs its own requests.
-    const response = await window.fetch(url, { credentials: 'include', cache: 'no-store' });
-    if (!response.ok) throw new Error('收藏请求失败');
-    return response.json() as Promise<unknown>;
-}
-/** Advances the favorites tab's actual scroller; visible-only controls avoid hidden template tabs. */
-export function advanceFavoritePage(activate = false): boolean {
-    const visible = (el: Element) => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
-    const tab = Array.from(document.querySelectorAll('button,[role=tab],a,span'))
-        .find(el => visible(el) && el.textContent?.trim() === '收藏');
-    if (activate && tab instanceof HTMLElement && tab.getAttribute('aria-selected') !== 'true' && !/active|selected/.test(tab.className)) tab.click();
-    const scrollers = [document.scrollingElement, ...Array.from(document.querySelectorAll('main,[class*="scroll"],[class*="content"],[class*="container"]'))]
-        .filter((el): el is HTMLElement => el instanceof HTMLElement && visible(el) && el.scrollHeight > el.clientHeight + 4);
-    for (const el of scrollers) { el.scrollTop = Math.min(el.scrollTop + Math.max(240, el.clientHeight * 0.8), el.scrollHeight); el.dispatchEvent(new Event('scroll', { bubbles: true })); }
-    return tab instanceof HTMLElement;
-}
+/** Pure browser JS string executed in an owned first-party renderer (no esbuild helpers). */
+export const REQUEST_JSON_SCRIPT = `async function requestJson(url) {
+  const response = await window.fetch(url, { credentials: 'include', cache: 'no-store' });
+  if (!response.ok) throw new Error('收藏请求失败');
+  return response.json();
+}`;
+
 /** Projects only note/video links rendered on the authenticated Douyin tab. */
-function readRenderedDouyinPageScript(): string {
-    return `(
-      async () => {
-        const all = new Map();
-        const visible = el => el instanceof HTMLElement && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
-        const collect = () => {
-          for (const link of Array.from(document.querySelectorAll('a[href]'))) {
-            let url;
-            try { url = new URL(link.href); } catch { continue; }
-            const cover = link.querySelector('img[alt]');
-            if (url.hostname !== 'www.douyin.com' || !/^\\/video\\/[1-9]\\d{0,19}\\/?$/.test(url.pathname)
-                || !cover?.alt?.trim() || !/(?:PackSourceEnum_COLLECTION|sc=cover)/i.test(cover.currentSrc || cover.src || '')) continue;
-            all.set(url.href, { url: url.href, title: cover.alt.replace(/\\s+/g, ' ').trim().slice(0, 240) });
-          }
-        };
-        let stableBottom = 0, previousSignature = '', previousMetrics = '';
-        let sawContainer = false;
-        for (let attempt = 0; attempt < 80; attempt++) {
-          const pageText = (document.title + ' ' + (document.body?.innerText || '')).slice(0, 12000);
-          const challenge = /验证码中间页|安全验证|访问验证|请完成验证|滑块验证|访问环境异常|captcha/i.test(pageText)
-            || Array.from(document.querySelectorAll('iframe')).some(frame => /verify|captcha/i.test(frame.src) && visible(frame));
-          if (challenge) return { urls: [], ready: false, challenge: true, surface: false, signature: '' };
-          collect();
-          const containers = [document.scrollingElement, ...Array.from(document.querySelectorAll('[data-e2e="scroll-list"],main,[class*="scroll"],[class*="content"],[class*="container"]'))]
-            .filter(visible);
-          if (containers.length) sawContainer = true;
-          const scrollers = containers.filter(el => el.scrollHeight > el.clientHeight + 4);
-          let moved = false;
-          for (const el of scrollers) {
-            const before = el.scrollTop;
-            el.scrollTop = Math.min(before + Math.max(240, el.clientHeight * 0.8), el.scrollHeight);
-            el.dispatchEvent(new Event('scroll', { bubbles: true }));
-            moved ||= el.scrollTop > before + 1;
-          }
-          const signature = [...all.keys()].join('|');
-          const metrics = scrollers.map(el => String(Math.round(el.scrollTop)) + '/' + String(Math.round(el.scrollHeight)) + '/' + String(Math.round(el.clientHeight))).join('|');
-          const unchanged = signature === previousSignature && metrics === previousMetrics;
-          if (!moved && unchanged && sawContainer) stableBottom++; else stableBottom = 0;
-          previousSignature = signature; previousMetrics = metrics;
-          if (stableBottom >= 8) break;
-          await new Promise(resolve => window.setTimeout(resolve, 500));
-        }
-        collect();
-        const urls = [...all.values()];
-        const signature = urls.map(value => value.url).join('|');
-        const surface = !!document.querySelector('[data-e2e="scroll-list"]')
-          || Array.from(document.querySelectorAll('button,[role="tab"],a,span')).some(el => el.textContent?.trim() === '收藏');
-        return { urls, ready: stableBottom >= 8, challenge: false, surface, signature };
-      }
-    )()`;
-}
-function advanceFavoritePageScript(activate: boolean): string {
-    return `(() => {
-        const visible = el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
-        const tab = Array.from(document.querySelectorAll('button,[role=tab],a,span'))
-            .find(el => visible(el) && el.textContent?.trim() === '收藏');
-        if (${JSON.stringify(activate)} && tab instanceof HTMLElement && tab.getAttribute('aria-selected') !== 'true' && !/active|selected/.test(tab.className)) tab.click();
-        const scrollers = [document.scrollingElement, ...Array.from(document.querySelectorAll('[data-e2e="scroll-list"],main,[class*="scroll"],[class*="content"],[class*="container"]'))]
-            .filter(el => el instanceof HTMLElement && visible(el) && el.scrollHeight > el.clientHeight + 4);
-        for (const el of scrollers) { el.scrollTop = Math.min(el.scrollTop + Math.max(240, el.clientHeight * 0.8), el.scrollHeight); el.dispatchEvent(new Event('scroll', { bubbles: true })); }
-        return tab instanceof HTMLElement;
-    })()`;
-}
-interface FavoriteWebContents {
+export const READ_RENDERED_DOUYIN_PAGE_SCRIPT = `async function readRenderedDouyinPage() {
+  const all = new Map();
+  const visible = (el) => el instanceof HTMLElement && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+  const collect = () => {
+    for (const link of Array.from(document.querySelectorAll('a[href]'))) {
+      let url;
+      try { url = new URL(link.href); } catch { continue; }
+      const cover = link.querySelector('img[alt]');
+      if (url.hostname !== 'www.douyin.com' || !/^\\/video\\/[1-9]\\d{0,19}\\/?$/.test(url.pathname)
+          || !(cover && cover.alt && cover.alt.trim()) || !/(?:PackSourceEnum_COLLECTION|sc=cover)/i.test(cover.currentSrc || cover.src || '')) continue;
+      all.set(url.href, { url: url.href, title: cover.alt.replace(/\\s+/g, ' ').trim().slice(0, 240) });
+    }
+  };
+  let stableBottom = 0, previousSignature = '', previousMetrics = '';
+  let sawContainer = false;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const pageText = (document.title + ' ' + ((document.body && document.body.innerText) || '')).slice(0, 12000);
+    const challenge = /验证码中间页|安全验证|访问验证|请完成验证|滑块验证|访问环境异常|captcha/i.test(pageText)
+      || Array.from(document.querySelectorAll('iframe')).some((frame) => /verify|captcha/i.test(frame.src) && visible(frame));
+    if (challenge) return { urls: [], ready: false, challenge: true, surface: false, signature: '' };
+    collect();
+    const containers = [document.scrollingElement, ...Array.from(document.querySelectorAll('[data-e2e="scroll-list"],main,[class*="scroll"],[class*="content"],[class*="container"]'))]
+      .filter(visible);
+    if (containers.length) sawContainer = true;
+    const scrollers = containers.filter((el) => el.scrollHeight > el.clientHeight + 4);
+    let moved = false;
+    for (const el of scrollers) {
+      const before = el.scrollTop;
+      el.scrollTop = Math.min(before + Math.max(240, el.clientHeight * 0.8), el.scrollHeight);
+      el.dispatchEvent(new Event('scroll', { bubbles: true }));
+      moved = moved || el.scrollTop > before + 1;
+    }
+    const signature = [...all.keys()].join('|');
+    const metrics = scrollers.map((el) => String(Math.round(el.scrollTop)) + '/' + String(Math.round(el.scrollHeight)) + '/' + String(Math.round(el.clientHeight))).join('|');
+    const unchanged = signature === previousSignature && metrics === previousMetrics;
+    if (!moved && unchanged && sawContainer) stableBottom++; else stableBottom = 0;
+    previousSignature = signature; previousMetrics = metrics;
+    if (stableBottom >= 8) break;
+    await new Promise((resolve) => window.setTimeout(resolve, 500));
+  }
+  collect();
+  const urls = [...all.values()];
+  const signature = urls.map((value) => value.url).join('|');
+  const surface = !!document.querySelector('[data-e2e="scroll-list"]')
+    || Array.from(document.querySelectorAll('button,[role="tab"],a,span')).some((el) => el.textContent && el.textContent.trim() === '收藏');
+  return { urls, ready: stableBottom >= 8, challenge: false, surface, signature };
+}`;
+
+export const ADVANCE_FAVORITE_PAGE_SCRIPT = `function advanceFavoritePage(activate = false) {
+  const visible = (el) => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+  const tab = Array.from(document.querySelectorAll('button,[role=tab],a,span'))
+    .find((el) => visible(el) && el.textContent && el.textContent.trim() === '收藏');
+  if (activate && tab instanceof HTMLElement && tab.getAttribute('aria-selected') !== 'true' && !/active|selected/.test(tab.className)) tab.click();
+  const scrollers = [document.scrollingElement, ...Array.from(document.querySelectorAll('[data-e2e="scroll-list"],main,[class*="scroll"],[class*="content"],[class*="container"]'))]
+    .filter((el) => el instanceof HTMLElement && visible(el) && el.scrollHeight > el.clientHeight + 4);
+  for (const el of scrollers) { el.scrollTop = Math.min(el.scrollTop + Math.max(240, el.clientHeight * 0.8), el.scrollHeight); el.dispatchEvent(new Event('scroll', { bubbles: true })); }
+  return tab instanceof HTMLElement;
+}`;
+
+export const CHECK_DOUYIN_CHALLENGE_SCRIPT = `function checkDouyinChallenge() {
+  const text = (document.title + ' ' + ((document.body && document.body.innerText) || '')).slice(0, 12000);
+  const visible = (el) => el instanceof HTMLElement && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+  return {
+    challenge: /验证码中间页|安全验证|访问验证|请完成验证|滑块验证|访问环境异常|captcha/i.test(text)
+      || Array.from(document.querySelectorAll('iframe')).some((frame) => /verify|captcha/i.test(frame.src) && visible(frame)),
+  };
+}`;
+interface FavoriteWebContents extends RendererWebContents {
     getURL(): string;
-    executeJavaScript(script: string, gesture: boolean): Promise<unknown>;
+    executeJavaScript(script: string, gesture?: boolean): Promise<unknown>;
     debugger: {
         attach(version: string): void; detach(): void;
         on(event: string, fn: (event: unknown, method: string, params: { requestId: string; response?: { url: string; status: number } }) => void): void;
@@ -210,30 +212,39 @@ interface FavoriteWebContents {
         sendCommand(method: string, params?: Record<string, unknown>): Promise<unknown>;
     };
 }
+type FavoriteScriptRunner = (stage: string, scriptExpr: string, args?: unknown[], timeoutMs?: number) => Promise<unknown>;
 export async function loadFavoriteItems(platform: FavoritePlatform, sessions: SiteSessions, signal: AbortSignal, onPage: (progress: FavoriteProgress) => Promise<void>, onStatus?: (message: string) => void): Promise<void> {
     signal.throwIfAborted();
     const win = await sessions.open(platform, false), web = win.webContents as FavoriteWebContents;
+    const consoleCapture = attachConsoleCapture(web);
     const stop = () => sessions.release(win);
     signal.addEventListener('abort', stop, { once: true });
-    const run = async (script: string, timeoutMs = 20000) => {
+    const run: FavoriteScriptRunner = async (stage, scriptExpr, args = [], timeoutMs = 20000) => {
         signal.throwIfAborted();
         if (!sessions.allowed(platform, web.getURL())) throw new Error('收藏页面已离开原站，读取已停止');
         if (platform !== 'bilibili') {
+            const wrapped = buildRendererScript(stage, scriptExpr, args);
             const evaluated = object(await withAbort(web.debugger.sendCommand('Runtime.evaluate', {
-                expression: script, awaitPromise: true, returnByValue: true,
+                expression: wrapped, awaitPromise: true, returnByValue: true,
             }), AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])));
             if (Object.prototype.hasOwnProperty.call(evaluated, 'result')) {
                 const exception = object(evaluated.exceptionDetails);
                 if (Object.keys(exception).length) throw new Error(text(object(exception.exception).description) || '原站页面脚本执行失败');
-                return object(evaluated.result).value;
+                return unwrapRendererResult(stage, object(evaluated.result).value, () => consoleCapture.errors());
             }
         }
         for (let attempt = 0; ; attempt++) {
             try {
-                return await withAbort(web.executeJavaScript(script, false), AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
+                return await withAbort(
+                    executeRendererScript(web, stage, scriptExpr, args, () => consoleCapture.errors()),
+                    AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+                );
             } catch (error) {
+                if (error instanceof RendererScriptError) throw error;
                 const failure = error instanceof Error ? error : new Error('收藏页面脚本执行失败');
-                if (signal.aborted || attempt >= 3 || !/Script failed to execute|(?:frame|context).*(?:destroy|navigat)|收藏页面脚本执行失败/i.test(failure.message)) throw failure;
+                const retryable = isTransientRendererError(error)
+                    || /Script failed to execute|收藏页面脚本执行失败/i.test(failure.message);
+                if (signal.aborted || attempt >= 3 || !retryable) throw failure;
                 await delay(350, signal);
                 if (!sessions.allowed(platform, web.getURL())) throw failure;
             }
@@ -243,7 +254,7 @@ export async function loadFavoriteItems(platform: FavoritePlatform, sessions: Si
     try {
         if (platform === 'bilibili') {
             await navigate('https://www.bilibili.com/');
-            const get = async (url: string) => object(await run(`(${requestJson.toString()})(${JSON.stringify(url)})`));
+            const get = async (url: string) => object(await run('favorite-request-json', REQUEST_JSON_SCRIPT, [url]));
             const nav = await get('https://api.bilibili.com/x/web-interface/nav'), me = object(nav.data);
             if (nav.code !== 0 || me.isLogin !== true || !Number.isSafeInteger(me.mid)) throw new AuthorizationRequired('请先登录 B站账号');
             const folderResponse = await get(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${Number(me.mid)}&type=2`);
@@ -267,12 +278,13 @@ export async function loadFavoriteItems(platform: FavoritePlatform, sessions: Si
             }
         } else await readSignedFavorites(platform, sessions, win, run, navigate, signal, onPage, onStatus);
     } finally {
+        consoleCapture.detach();
         signal.removeEventListener('abort', stop);
         sessions.release(win);
     }
 }
 async function readSignedFavorites(platform: Exclude<FavoritePlatform, 'bilibili'>, sessions: SiteSessions, win: SiteWindow,
-    run: (script: string, timeoutMs?: number) => Promise<unknown>, navigate: (url: string) => Promise<void>, signal: AbortSignal,
+    run: FavoriteScriptRunner, navigate: (url: string) => Promise<void>, signal: AbortSignal,
     onPage: (progress: FavoriteProgress) => Promise<void>, onStatus?: (message: string) => void): Promise<void> {
     const web = win.webContents as FavoriteWebContents;
     let selfId = '', failure: Error | undefined, reading = false, finished = false, pages = 0, renderedSignature = '';
@@ -394,10 +406,10 @@ async function readSignedFavorites(platform: Exclude<FavoritePlatform, 'bilibili
             }
             if (win.isDestroyed() || !sessions.allowed(platform, web.getURL())) throw new Error('收藏窗口已关闭或离开原站');
             if (platform === 'douyin' && !received.length) {
-                const activated = await run(advanceFavoritePageScript(!tabActivated));
+                const activated = await run('favorite-advance', ADVANCE_FAVORITE_PAGE_SCRIPT, [!tabActivated]);
                 tabActivated ||= activated === true;
                 await delay(700, signal);
-                const rendered = object(await run(readRenderedDouyinPageScript(), 60000));
+                const rendered = object(await run('favorite-douyin-dom', READ_RENDERED_DOUYIN_PAGE_SCRIPT, [], 60000));
                 if (rendered.challenge === true) {
                     win.show?.(); win.focus?.();
                     onStatus?.('抖音安全验证中，请在弹出的抖音窗口完成验证；验证完成后会自动继续读取收藏。');
@@ -406,12 +418,7 @@ async function readSignedFavorites(platform: Exclude<FavoritePlatform, 'bilibili
                     while (Date.now() < challengeDeadline) {
                         signal.throwIfAborted();
                         await delay(1000, signal);
-                        const state = object(await run(`(() => {
-                            const text = (document.title + ' ' + (document.body?.innerText || '')).slice(0, 12000);
-                            const visible = el => el instanceof HTMLElement && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
-                            return { challenge: /验证码中间页|安全验证|访问验证|请完成验证|滑块验证|访问环境异常|captcha/i.test(text)
-                                || Array.from(document.querySelectorAll('iframe')).some(frame => /verify|captcha/i.test(frame.src) && visible(frame)) };
-                        })()`));
+                        const state = object(await run('favorite-douyin-challenge', CHECK_DOUYIN_CHALLENGE_SCRIPT));
                         if (state.challenge !== true) { cleared = true; break; }
                     }
                     if (!cleared) throw new AuthorizationRequired('抖音安全验证未完成，请在弹出的抖音窗口完成验证后重新读取收藏');
@@ -445,7 +452,7 @@ async function readSignedFavorites(platform: Exclude<FavoritePlatform, 'bilibili
             if (!finished) {
                 if (Date.now() > deadline) throw new Error('收藏加载超时，已保留读取到的条目；请在原站完成验证后重新读取');
                 if (platform !== 'douyin') {
-                    const activated = await run(advanceFavoritePageScript(!tabActivated));
+                    const activated = await run('favorite-advance', ADVANCE_FAVORITE_PAGE_SCRIPT, [!tabActivated]);
                     tabActivated ||= activated === true;
                     await delay(600, signal);
                 }

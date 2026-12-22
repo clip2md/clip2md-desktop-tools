@@ -119,7 +119,7 @@ export function douyinWorkId(value: string): string | undefined {
     )
       return;
     const pathId = url.pathname.match(
-      /^\/(?:share\/)?(?:video|note|article)\/([1-9]\d{0,19})(?:\/|$)/,
+      /^\/(?:share\/)?(?:video|note|article|slides)\/([1-9]\d{0,19})(?:\/|$)/,
     )?.[1];
     const queryId = url.searchParams.get("modal_id") || url.searchParams.get("aweme_id");
     return pathId || (/^[1-9]\d{0,19}$/.test(queryId || "") ? queryId! : undefined);
@@ -133,6 +133,7 @@ export function canonicalDouyinVideoUrl(value: string): string | undefined {
   if (!id) return;
   try {
     const path = new URL(value).pathname;
+    if (/^\/(?:share\/)?slides\//.test(path)) return `https://www.douyin.com/slides/${id}`;
     return /^\/(?:share\/)?(?:note|article)\//.test(path)
       ? `https://www.douyin.com/note/${id}`
       : `https://www.douyin.com/video/${id}`;

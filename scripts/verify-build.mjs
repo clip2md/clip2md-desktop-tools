@@ -27,6 +27,8 @@ const forbiddenPatterns = [
   /sourceMappingURL=/,
   /installComponent|performUpdate|autoUpdateEnabled|--update-to/,
   /eval\s*\(/,
+  /\.toString\(\)\s*\}\)\(/,
+  /executeJavaScript\([^)]*\.toString\(\)/,
   ...(manifest.clip2mdChannel === "market"
     ? [/cookies-from-browser["']\s*,\s*["'][a-z]/]
     : []),

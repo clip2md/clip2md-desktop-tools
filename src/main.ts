@@ -24,7 +24,7 @@ import { AuthorizationRequired, LoginWindowError, SiteSessions } from "./auth";
 import { setCredentialProvider } from "./adapters/network";
 import { collect, LocalMediaNoAudio } from "./collector";
 import { MaterialStore } from "./storage";
-import { enqueue, readQueueState, serializeQueueState, taskKey, pauseQueueForUpdate, queueBucket, queueCounts, clearFailedJobs, clearAllJobs, type Job, type QueueState, } from "./queue";
+import { enqueue, readQueueState, serializeQueueState, taskKey, pauseQueueForUpdate, queueBucket, queueCounts, clearFailedJobs, clearAllJobs, jobOutcome, jobStateLabel, type Job, type QueueState, } from "./queue";
 import { nowBeijingDateTime } from "./date-format";
 import { FavoriteImportModal } from './favorite-import-modal';
 const STATE_KEY = "clipmd-desktop-state-v1";
@@ -365,6 +365,7 @@ export default class DesktopTools extends Plugin {
         this.registerEvent(this.events.on(BRIDGE_EVENTS.saved, (value) => {
             if (isTaskContext(value))
                 void this.attaching
+                    .catch(() => undefined)
                     .then(() => this.onTaskSaved(value))
                     .catch(() => this.updateStatus("素材任务未能加入队列"));
         }));
@@ -623,30 +624,63 @@ export default class DesktopTools extends Plugin {
         }
         const cached = await this.readValues(context);
         const resolved=await this.bridge.resolveTask?.(context.taskId);
-        const c: TaskContext = { ...context, contentVersion: context.revision, notePath: resolved?.notePath || [context.targetFolder ?? 'Clip2MD',`${context.taskId}.md`].filter(Boolean).join('/'), daily: false };
+        const c: TaskContext = {
+            ...context,
+            ...(resolved?.resolvedUrl ? { resolvedUrl: resolved.resolvedUrl } : context.resolvedUrl ? { resolvedUrl: context.resolvedUrl } : {}),
+            contentVersion: context.revision,
+            notePath: resolved?.notePath || [context.targetFolder ?? 'Clip2MD',`${context.taskId}.md`].filter(Boolean).join('/'),
+            daily: false,
+        };
         const values: Record<string, string | number | string[]> = { ...(cached || {}) };
-        for (const feature of ["metadata", "images", "video", "comments", "files"] as const) {
-            const materialNames = ['local_assets', 'local_cover', 'local_media', 'local_gallery'];
-            const needed = feature === "metadata"
-                ? names.some(name => !name.startsWith("local_transcript") && name !== "local_transcribed_at" && !materialNames.includes(name))
-                : names.includes('local_assets') || (feature === 'images' && names.some(name => name === 'local_cover' || name === 'local_gallery'))
-                    || (feature === 'video' && names.includes('local_media'));
-            if (needed && supportsFeature(platformFor(context.sourceUrl),feature) && this.settings.platforms[platformFor(context.sourceUrl)][feature]) {
-                const result = await collect(c, feature, this.settings, this.sessions, this.store, signal, message => this.updateStatus(message));
-                if(result.failures?.length)throw new Error(`部分素材保存失败：${result.failures.join('；')}`);
-                for (const [name, value] of Object.entries(result.properties))
-                    if (value !== undefined)
-                        values[`local_${name}`] = value;
-                if (result.assets.length)
-                    values.local_assets = [...new Set([...(Array.isArray(values.local_assets) ? values.local_assets : []), ...result.assets])];
-                if (feature === 'images') {
-                    values.local_cover = result.assets[0] || '';
-                    values.local_gallery = [...new Set(result.assets)];
+        let collectedAny = false;
+        let firstError: unknown;
+        try {
+            for (const feature of ["metadata", "images", "video", "comments", "files"] as const) {
+                const materialNames = ['local_assets', 'local_cover', 'local_media', 'local_gallery'];
+                const needed = feature === "metadata"
+                    ? names.some(name => !name.startsWith("local_transcript") && name !== "local_transcribed_at" && !materialNames.includes(name))
+                    : names.includes('local_assets') || (feature === 'images' && names.some(name => name === 'local_cover' || name === 'local_gallery'))
+                        || (feature === 'video' && names.includes('local_media'));
+                if (needed && supportsFeature(platformFor(context.sourceUrl),feature) && this.settings.platforms[platformFor(context.sourceUrl)][feature]) {
+                    try {
+                        const result = await collect(c, feature, this.settings, this.sessions, this.store, signal, message => this.updateStatus(message));
+                        for (const [name, value] of Object.entries(result.properties))
+                            if (value !== undefined) {
+                                values[`local_${name}`] = value;
+                                collectedAny = true;
+                            }
+                        if (result.assets.length) {
+                            values.local_assets = [...new Set([...(Array.isArray(values.local_assets) ? values.local_assets : []), ...result.assets])];
+                            collectedAny = true;
+                        }
+                        if (feature === 'images') {
+                            values.local_cover = result.assets[0] || '';
+                            values.local_gallery = [...new Set(result.assets)];
+                            collectedAny = true;
+                        }
+                        if (feature === 'video') {
+                            values.local_media = [...new Set(result.assets.filter(file=>/\.(?:mp4|m4v|mkv|webm|mov|ogv|mpeg|mpg|mp3|m4a|wav|ogg|oga|flac|opus|aac|3gp|m3u8|ts|flv)$/i.test(file)))];
+                            collectedAny = true;
+                        }
+                        if (result.failures?.length)
+                            throw new Error(`部分素材保存失败：${result.failures.join('；')}`);
+                    } catch (error) {
+                        if (signal.aborted) throw error;
+                        if (firstError === undefined) firstError = error;
+                        this.logger?.log("template_values.partial_failure", {
+                            taskId: context.taskId,
+                            feature,
+                            reason: localFailureReason(error),
+                        }, "warn", undefined, error);
+                    }
                 }
-                if (feature === 'video') values.local_media = [...new Set(result.assets.filter(file=>/\.(?:mp4|m4v|mkv|webm|mov|ogv|mpeg|mpg|mp3|m4a|wav|ogg|oga|flac|opus|aac|3gp|m3u8|ts|flv)$/i.test(file)))];
             }
+        } finally {
+            if (collectedAny || firstError === undefined)
+                await this.writeValues(context, values).catch(() => undefined);
         }
-        await this.writeValues(context, values);
+        if (firstError !== undefined && !collectedAny)
+            throw firstError instanceof Error ? firstError : new Error(typeof firstError === "string" && firstError ? firstError : "本地模板素材采集失败");
         return values;
     }
     private async requirePlatformLogin(sourceUrl:string,signal:AbortSignal):Promise<void> {
@@ -1219,8 +1253,10 @@ export default class DesktopTools extends Plugin {
         await this.autoRetryProtectedPlatformJobs();
     }
     private async onTaskSaved(context: TaskContext): Promise<void> {
-        if (!this.alive || !this.bridge || !this.manuallyEnabled)
+        if (!this.alive || !this.bridge || !this.manuallyEnabled) {
+            this.logger?.log("queue.skipped", { taskId: context.taskId, reason: "disabled" });
             return;
+        }
         if (this.scope !== context.bindingScope) {
             this.generation++;
             this.active?.abort();
@@ -1228,11 +1264,22 @@ export default class DesktopTools extends Plugin {
             await this.sessions.setScope(this.scope);
         }
         const platform = platformFor(context.sourceUrl);
-        if (!this.settings.platformEnabled[platform]) return;
+        if (!this.settings.platformEnabled[platform]) {
+            this.logger?.log("queue.skipped", { taskId: context.taskId, platform, reason: "platform_disabled" });
+            return;
+        }
+        const enqueued: Feature[] = [];
         for (const feature of FEATURES)
             if (this.settings.platforms[platform][feature] &&
-                supportsFeature(platform, feature))
+                supportsFeature(platform, feature)) {
                 enqueue(this.state, context, feature);
+                enqueued.push(feature);
+            }
+        if (!enqueued.length) {
+            this.logger?.log("queue.skipped", { taskId: context.taskId, platform, reason: "no_enabled_features" });
+            return;
+        }
+        this.logger?.log("queue.enqueued", { taskId: context.taskId, platform, count: enqueued.length });
         this.persist();
         this.drain();
     }
@@ -1250,12 +1297,25 @@ export default class DesktopTools extends Plugin {
             return;
         if (this.queuePaused) return;
         const now = Date.now();
-        const next = this.state.jobs
-            .filter(j => j.status === 'queued' && j.context.bindingScope === this.scope && (j.nextAttemptAt || 0) > now)
+        const scopedQueued = this.state.jobs.filter(
+            (j) => j.status === "queued" && j.context.bindingScope === this.scope,
+        );
+        const hasReady = scopedQueued.some((j) => !j.nextAttemptAt || j.nextAttemptAt <= now);
+        const nextDelayed = scopedQueued
+            .filter((j) => (j.nextAttemptAt || 0) > now)
             .sort((a, b) => (a.nextAttemptAt || 0) - (b.nextAttemptAt || 0))[0];
-        if (next) {
+        if (nextDelayed) {
             if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
-            this.retryTimer = window.setTimeout(() => { this.retryTimer = null; this.drain(); }, Math.max(250, (next.nextAttemptAt || now) - now));
+            this.retryTimer = window.setTimeout(() => { this.retryTimer = null; this.drain(); }, Math.max(250, (nextDelayed.nextAttemptAt || now) - now));
+        }
+        if (!hasReady) {
+            if (nextDelayed) {
+                this.logger?.log("queue.deferred", {
+                    taskId: nextDelayed.context.taskId,
+                    feature: nextDelayed.feature,
+                    delayMs: Math.max(250, (nextDelayed.nextAttemptAt || now) - now),
+                });
+            }
             return;
         }
         this.running = this.runQueue()
@@ -1312,6 +1372,7 @@ export default class DesktopTools extends Plugin {
                 job.context = context;
                 this.logger?.log("queue.started", { taskId: job.context.taskId, feature: job.feature }, "info", operation);
                 job.status = "running";
+                delete job.outcome;
                 job.attempts++;
                 job.message = "正在处理";
                 this.persist();
@@ -1344,7 +1405,7 @@ export default class DesktopTools extends Plugin {
                             /\.(?:png|jpe?g|webp|gif|svg|bmp|avif)$/i.test(file));
                     const completedAssets = this.state.jobs
                         .filter((candidate) => candidate !== job &&
-                            candidate.status === "complete" &&
+                            (candidate.status === "complete" || candidate.status === "waiting-write") &&
                             candidate.context.bindingScope === context.bindingScope &&
                             candidate.context.taskId === context.taskId &&
                             candidate.context.sourceUrl === context.sourceUrl)
@@ -1371,7 +1432,9 @@ export default class DesktopTools extends Plugin {
                     const assets = [...result.assets, supplement];
                     saved = {
                         properties: result.properties,
-                        ...(result.failures?.length?{failures:result.failures}:{}),
+                        ...(result.failures?.length ? { failures: result.failures } : {}),
+                        ...(result.skipped ? { skipped: true } : {}),
+                        ...(result.skipReason ? { skipReason: result.skipReason } : {}),
                         assets,
                         files: await this.store.manifest(result.assets, controller.signal),
                     };
@@ -1388,18 +1451,42 @@ export default class DesktopTools extends Plugin {
                     throw new Error("笔记身份变化，未关联旧素材");
                 job.context = latest;
                 const key = taskKey(latest), previous = this.state.properties[key] || {};
+                const taskJobAssets = this.state.jobs
+                    .filter(
+                        (candidate) =>
+                            candidate.context.bindingScope === latest.bindingScope &&
+                            candidate.context.taskId === latest.taskId &&
+                            candidate.context.sourceUrl === latest.sourceUrl &&
+                            Array.isArray(candidate.saved?.assets) &&
+                            candidate.saved.assets.length > 0,
+                    )
+                    .flatMap((candidate) => candidate.saved!.assets);
+                const diskAssets = typeof (this.store as unknown as { listTaskAssets?: unknown }).listTaskAssets === "function"
+                    ? this.store.listTaskAssets(latest)
+                    : [];
                 const assets = [
                     ...new Set([
                         ...(Array.isArray(previous.assets) ? previous.assets : []),
+                        ...taskJobAssets,
+                        ...diskAssets,
                         ...saved.assets,
                     ]),
                 ];
+                const supplementFile =
+                    saved.assets.find((file) => file.endsWith("-本地资料.md") || file.startsWith("Clip2MD Supplements/")) ||
+                    assets.find((file) => file.endsWith("-本地资料.md") || file.startsWith("Clip2MD Supplements/"));
+                const sourceNoteLink = supplementFile
+                    ? `[[${supplementFile.replace(/\.md$/i, "")}|本地资料]]`
+                    : typeof previous.source_note === "string" && previous.source_note
+                        ? previous.source_note
+                        : undefined;
                 const mediaAssets = assets.filter((file) => /\.(?:mp4|m4v|mkv|webm|mov|ogv|mpeg|mpg|mp3|m4a|wav|ogg|oga|flac|opus|aac|3gp|m3u8|ts|flv)$/i.test(file));
                 const imageAssets = assets.filter((file) => /\.(?:png|jpe?g|webp|gif|svg|bmp|avif)$/i.test(file));
                 const incoming: LocalProperties = {
                     ...previous,
                     ...saved.properties,
                     assets,
+                    ...(sourceNoteLink ? { source_note: sourceNoteLink } : {}),
                 };
                 const applied = await this.bridge.applyMetadata({
                     context: latest,
@@ -1410,6 +1497,7 @@ export default class DesktopTools extends Plugin {
                         local_media: mediaAssets,
                         local_cover: imageAssets[0] || "",
                         local_gallery: imageAssets,
+                        ...(sourceNoteLink ? { local_source_note: sourceNoteLink } : {}),
                     },
                     replaceUserValues: job.replaceUserValues === true,
                 });
@@ -1421,12 +1509,26 @@ export default class DesktopTools extends Plugin {
                     if(saved.failures?.length)throw new Error(`部分资源未完成（${saved.failures.length} 项）：${saved.failures.join('；')}`);
                     job.status = "complete";
                     job.replaceUserValues = false;
-                    job.message = applied.preserved.length
-                        ? "已保存；保留用户修改的属性"
-                        : "素材与关联已保存";
+                    const unlinked = !saved.skipped && (
+                        (applied.preserved.includes("assets") && assets.length > 0) ||
+                        (applied.preserved.includes("source_note") && !!sourceNoteLink)
+                    );
+                    if (saved.skipped) {
+                        job.outcome = "skipped";
+                        job.message = saved.skipReason || "已跳过";
+                    } else if (unlinked) {
+                        job.outcome = "saved-unlinked";
+                        job.message = "素材已保存到本地，但主笔记关联属性已被手动修改而未覆盖";
+                    } else {
+                        job.outcome = "collected";
+                        job.message = applied.preserved.length
+                            ? "已保存；保留用户修改的属性"
+                            : "素材与关联已保存";
+                    }
                 }
                 else {
                     job.status = "waiting-write";
+                    job.outcome = "saved-unlinked";
                     job.message =
                         applied.status === "deferred"
                             ? "素材已保存，等待旧版同步回执完成后重试关联"
@@ -1451,7 +1553,12 @@ export default class DesktopTools extends Plugin {
                 if (canRetry) {
                     job.retryCount = retryCount + 1;
                     job.nextAttemptAt = Date.now() + (2 ** retryCount) * 60_000;
-                } else delete job.nextAttemptAt;
+                    job.outcome = "retrying";
+                } else {
+                    delete job.nextAttemptAt;
+                    if (job.status === "failed") job.outcome = "failed";
+                    else delete job.outcome;
+                }
                 job.lastError = error instanceof Error ? error.message.slice(0, 200) : "素材处理失败";
                 job.message = controller.signal.aborted
                     ? "已停止，可手动重试"
@@ -1483,6 +1590,7 @@ export default class DesktopTools extends Plugin {
                     taskId: job.context.taskId,
                     feature: job.feature,
                     status: job.status,
+                    outcome: jobOutcome(job),
                     durationMs: Date.now() - startedAt,
                     attempt: job.attempts,
                     message: job.message
@@ -2088,7 +2196,21 @@ export default class DesktopTools extends Plugin {
             .filter(j => this.queueFilter === 'all' || (this.queueFilter === 'cloud-failed' ? j.context.cloudStatus === 'failed' : j.status === 'failed'))
             .slice(-30).reverse();
         const counts = queueCounts(scopedJobs);
-        const queueCountText = ([['进行中', counts['in-progress']], ['失败', counts.failed], ['成功', counts.complete]] as Array<[string, number]>)
+        const now = Date.now();
+        const outcomeCounts = {
+            collected: scopedJobs.filter((j) => jobOutcome(j, now) === "collected").length,
+            skipped: scopedJobs.filter((j) => jobOutcome(j, now) === "skipped").length,
+            unlinked: scopedJobs.filter((j) => jobOutcome(j, now) === "saved-unlinked").length,
+            retrying: scopedJobs.filter((j) => jobOutcome(j, now) === "retrying").length,
+        };
+        const queueCountText = ([
+            ['进行中', counts['in-progress']],
+            ['待重试', outcomeCounts.retrying],
+            ['已保存未关联', outcomeCounts.unlinked],
+            ['失败', counts.failed],
+            ['已采集', outcomeCounts.collected],
+            ['已跳过', outcomeCounts.skipped],
+        ] as Array<[string, number]>)
             .filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`).join(' · ');
         queueSummary.setText(queueCountText || '暂无任务');
         const groups: Array<[string, 'in-progress' | 'failed' | 'complete']> = [['进行中', 'in-progress'], ['失败', 'failed'], ['成功', 'complete']];
@@ -2102,11 +2224,13 @@ export default class DesktopTools extends Plugin {
                 const row = group.createDiv({ cls: "clip2md-queue-item" });
                 const title = job.context.noteTitle || job.context.sourceTitle || job.context.notePath.split('/').pop()?.replace(/\.md$/i, '') || `任务 #${job.context.taskId}`;
                 const platform = LOCAL_PLATFORM_LABELS[platformFor(job.context.sourceUrl)] || platformFor(job.context.sourceUrl);
-                const stateLabel = { queued: '排队中', running: '处理中', 'waiting-auth': '等待授权', 'waiting-write': '等待写入', failed: '失败', cancelled: '已停止', complete: '已完成' }[job.status];
+                const stateLabel = jobStateLabel(job, now);
                 const cloud = job.context.cloudStatus === 'failed' ? ' · 云端失败' : '';
+                const canManualRetry = retryable.has(job.status) || jobOutcome(job, now) === "saved-unlinked";
                 new Setting(row).setName(title).setDesc(`任务 #${job.context.taskId} · ${platform} · ${labels[job.feature]} · ${stateLabel}${cloud}${job.retryCount ? ` · 重试 ${job.retryCount}/3` : ''}\n${job.lastError || job.message}`)
-                    .addButton(button => { button.buttonEl.dataset.control = `retry-${job.key}`; return button.setButtonText("重试").setDisabled(!retryable.has(job.status)).onClick(() => {
+                    .addButton(button => { button.buttonEl.dataset.control = `retry-${job.key}`; return button.setButtonText("重试").setDisabled(!canManualRetry).onClick(() => {
                         job.status = "queued";
+                        delete job.outcome;
                         job.retryCount = 0;
                         delete job.nextAttemptAt;
                         delete job.lastError;

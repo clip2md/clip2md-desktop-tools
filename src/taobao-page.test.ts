@@ -1,8 +1,18 @@
 // @vitest-environment jsdom
+import vm from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
-import { taobaoLoadStep } from './taobao-page';
+import { TAOBAO_LOAD_STEP_SCRIPT, type TaobaoLoadStepResult } from './taobao-page';
+
+const taobaoLoadStep = vm.runInThisContext(
+  '(' + TAOBAO_LOAD_STEP_SCRIPT + ')',
+) as (scroll?: boolean) => TaobaoLoadStepResult;
 
 afterEach(()=>{document.head.innerHTML='';document.body.innerHTML='';vi.restoreAllMocks();});
+
+it('exports a pure browser script string without esbuild helpers',()=>{
+  expect(TAOBAO_LOAD_STEP_SCRIPT).not.toMatch(/\b__name\b/);
+  expect(typeof taobaoLoadStep).toBe('function');
+});
 
 it('waits for the product heading and scrolls only the detail region',()=>{
   document.body.innerHTML='<div id="description">详情<img src="/image.jpg"></div><section class="reviews">评论</section>';

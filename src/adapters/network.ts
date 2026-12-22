@@ -184,14 +184,10 @@ async function readPublicResource(
 }
 
 /** One wall-clock budget includes DNS, redirects and a slowly streaming response. */
-async function readWithDeadline(
-  value: string,
+async function withResourceDeadline<T>(
   signal: AbortSignal,
-  maxBytes = MAX_BYTES,
-  referer?: string,
-  userAgent?: string,
-  allowTerminalError = false,
-) {
+  operation: (deadlineSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
   signal.throwIfAborted();
   const controller = new AbortController();
   const stop = () => controller.abort(signal.reason);
@@ -206,23 +202,118 @@ async function readWithDeadline(
     controller.signal.addEventListener("abort", rejectCanceled, { once: true });
   });
   try {
-    return await Promise.race([
-      readPublicResource(
-        value,
-        controller.signal,
-        0,
-        maxBytes,
-        referer,
-        userAgent,
-        allowTerminalError,
-      ),
-      canceled,
-    ]);
+    return await Promise.race([operation(controller.signal), canceled]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
     controller.signal.removeEventListener("abort", rejectCanceled);
   }
+}
+
+async function readWithDeadline(
+  value: string,
+  signal: AbortSignal,
+  maxBytes = MAX_BYTES,
+  referer?: string,
+  userAgent?: string,
+  allowTerminalError = false,
+) {
+  return withResourceDeadline(signal, (deadlineSignal) =>
+    readPublicResource(
+      value,
+      deadlineSignal,
+      0,
+      maxBytes,
+      referer,
+      userAgent,
+      allowTerminalError,
+    ),
+  );
+}
+
+async function resolvePublicRedirect(
+  value: string,
+  signal: AbortSignal,
+  redirects = 0,
+): Promise<string> {
+  signal.throwIfAborted();
+  const url = new URL(value);
+  if (
+    !["https:", "http:"].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    redirects > 5
+  )
+    throw new Error("来源链接或重定向无效");
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const addresses = net.isIP(hostname)
+    ? [{ address: hostname, family: net.isIP(hostname) }]
+    : await lookupWithSignal(hostname, signal);
+  signal.throwIfAborted();
+  if (
+    !addresses.length ||
+    addresses.some((item) => !isPublicAddress(item.address))
+  )
+    throw new Error("网页采集仅支持公网来源");
+  const pinned = addresses[0];
+  const headers = await sourceRequestHeaders(url.href);
+  const result = await new Promise<{ status: number; location?: string }>(
+    (resolve, reject) => {
+      let settled = false;
+      const done = (outcome: { status: number; location?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+      const request = (url.protocol === "https:" ? https : http).get(
+        url,
+        {
+          signal,
+          timeout: 30000,
+          headers,
+          lookup: (_hostname, options, callback) => {
+            if (options.all)
+              (
+                callback as unknown as (
+                  error: null,
+                  addresses: Array<{ address: string; family: number }>,
+                ) => void
+              )(null, [pinned]);
+            else callback(null, pinned.address, pinned.family);
+          },
+        },
+        (response) => {
+          const status = response.statusCode || 0;
+          const rawLocation = response.headers.location;
+          const location =
+            typeof rawLocation === "string"
+              ? rawLocation
+              : Array.isArray(rawLocation)
+                ? rawLocation[0]
+                : undefined;
+          response.on("error", () => {});
+          if (typeof response.resume === "function") response.resume();
+          if (typeof response.destroy === "function") response.destroy();
+          done({ status, location });
+        },
+      );
+      request.on("timeout", () => request.destroy(new Error("获取网页超时")));
+      request.on("error", fail);
+    },
+  );
+  signal.throwIfAborted();
+  if (result.status >= 300 && result.status < 400 && result.location)
+    return resolvePublicRedirect(
+      new URL(result.location, url).href,
+      signal,
+      redirects + 1,
+    );
+  return url.href;
 }
 
 export async function readWebPageResult(
@@ -254,24 +345,18 @@ export async function readWebPageResult(
 }
 
 /**
- * Resolve a public redirect without requiring the terminal response to be a
- * successful page.  Douyin short links commonly redirect through an
- * `iesdouyin.com` share URL and finish with a 404 shell, while the final URL
- * still contains the stable `/video/{aweme_id}` identity.
+ * Resolve a public redirect chain using response headers only, without
+ * downloading or decompressing the terminal response body. Short links such
+ * as `b23.tv` often land on large HTML pages (>500KB) and Douyin links may
+ * end with a 404 shell while the final URL carries the canonical identity.
  */
 export async function resolvePublicUrl(
   value: string,
   signal: AbortSignal,
 ): Promise<string> {
-  const result = await readWithDeadline(
-    value,
-    signal,
-    256 * 1024,
-    undefined,
-    undefined,
-    true,
+  return withResourceDeadline(signal, (deadlineSignal) =>
+    resolvePublicRedirect(value, deadlineSignal, 0),
   );
-  return result.url;
 }
 
 export async function readWebPage(

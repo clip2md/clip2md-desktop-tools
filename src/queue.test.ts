@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { clearAllJobs, clearFailedJobs, enqueue, jobKey, readQueueState, pauseQueueForUpdate, queueCounts, serializeQueueState, MAX_QUEUE_SERIALIZED_BYTES } from "./queue";
+import { describe, expect, it, vi } from "vitest";
+import { clearAllJobs, clearFailedJobs, enqueue, jobKey, jobOutcome, jobStateLabel, readQueueState, pauseQueueForUpdate, queueCounts, serializeQueueState, MAX_QUEUE_SERIALIZED_BYTES } from "./queue";
 import { normalizeSettings, platformFor, supportsFeature } from "./config";
 import type { TaskContext } from "./companion-protocol";
 const context: TaskContext = {
@@ -140,5 +140,127 @@ describe("queue persistence limits", () => {
     );
     expect(() => serializeQueueState(state)).toThrow("本机素材队列过大");
     expect(MAX_QUEUE_SERIALIZED_BYTES).toBe(4 * 1024 * 1024);
+  });
+});
+
+describe("granular job outcomes and backwards compatibility", () => {
+  it("derives jobOutcome and jobStateLabel across collected, skipped, saved-unlinked, retrying, failed and active states", () => {
+    const now = 1_700_000_000_000;
+    expect(jobOutcome({ status: "complete" }, now)).toBe("collected");
+    expect(jobStateLabel({ status: "complete" }, now)).toBe("已采集");
+
+    expect(
+      jobOutcome(
+        {
+          status: "complete",
+          saved: { skipped: true, skipReason: "图文不含视频", properties: {}, assets: [], files: [] },
+        },
+        now,
+      ),
+    ).toBe("skipped");
+    expect(
+      jobStateLabel(
+        {
+          status: "complete",
+          saved: { skipped: true, skipReason: "图文不含视频", properties: {}, assets: [], files: [] },
+        },
+        now,
+      ),
+    ).toBe("已跳过");
+    expect(jobOutcome({ status: "complete", outcome: "skipped" }, now)).toBe("skipped");
+    expect(jobStateLabel({ status: "complete", outcome: "skipped" }, now)).toBe("已跳过");
+
+    expect(jobOutcome({ status: "complete", outcome: "saved-unlinked" }, now)).toBe("saved-unlinked");
+    expect(jobStateLabel({ status: "complete", outcome: "saved-unlinked" }, now)).toBe("已保存未关联");
+    expect(jobOutcome({ status: "waiting-write" }, now)).toBe("saved-unlinked");
+    expect(jobStateLabel({ status: "waiting-write" }, now)).toBe("已保存未关联");
+
+    expect(jobOutcome({ status: "queued", retryCount: 1 }, now)).toBe("retrying");
+    expect(jobStateLabel({ status: "queued", retryCount: 1 }, now)).toBe("待重试");
+    expect(jobOutcome({ status: "queued", retryCount: 0, nextAttemptAt: now + 60_000 }, now)).toBe("retrying");
+    expect(jobStateLabel({ status: "queued", retryCount: 0, nextAttemptAt: now + 60_000 }, now)).toBe("待重试");
+
+    expect(jobOutcome({ status: "queued", retryCount: 0 }, now)).toBeUndefined();
+    expect(jobStateLabel({ status: "queued", retryCount: 0 }, now)).toBe("排队中");
+    expect(jobOutcome({ status: "running" }, now)).toBeUndefined();
+    expect(jobStateLabel({ status: "running" }, now)).toBe("采集中");
+    expect(jobOutcome({ status: "waiting-auth" }, now)).toBeUndefined();
+    expect(jobStateLabel({ status: "waiting-auth" }, now)).toBe("等待授权");
+    expect(jobOutcome({ status: "cancelled" }, now)).toBeUndefined();
+    expect(jobStateLabel({ status: "cancelled" }, now)).toBe("已停止");
+    expect(jobOutcome({ status: "failed" }, now)).toBe("failed");
+    expect(jobStateLabel({ status: "failed" }, now)).toBe("失败");
+  });
+
+  it("persists saved.skipped, saved.skipReason and outcome while rejecting invalid values", () => {
+    const state = readQueueState(null);
+    enqueue(state, context, "video");
+    state.jobs[0].status = "complete";
+    state.jobs[0].outcome = "skipped";
+    state.jobs[0].message = "抖音图文作品不含视频，已跳过视频采集。";
+    state.jobs[0].saved = {
+      skipped: true,
+      skipReason: "抖音图文作品不含视频，已跳过视频采集。",
+      properties: {},
+      assets: ["Notes/_local/42/42-本地资料.md"],
+      files: [],
+    };
+    const roundTripped = readQueueState(JSON.parse(serializeQueueState(state)));
+    expect(roundTripped.jobs[0].outcome).toBe("skipped");
+    expect(roundTripped.jobs[0].saved?.skipped).toBe(true);
+    expect(roundTripped.jobs[0].saved?.skipReason).toBe("抖音图文作品不含视频，已跳过视频采集。");
+
+    // Re-enqueuing clears the previous outcome.
+    expect(enqueue(roundTripped, context, "video", true)).toBe(true);
+    expect(roundTripped.jobs[0].outcome).toBeUndefined();
+
+    // Validation rejects malformed outcome, skipped flag and oversized skipReason.
+    const badOutcome = JSON.parse(serializeQueueState(state));
+    badOutcome.jobs[0].outcome = "unknown-outcome";
+    expect(() => readQueueState(badOutcome)).toThrow();
+
+    const badSkipped = JSON.parse(serializeQueueState(state));
+    badSkipped.jobs[0].saved.skipped = "yes";
+    expect(() => readQueueState(badSkipped)).toThrow();
+
+    const longSkipReason = JSON.parse(serializeQueueState(state));
+    longSkipReason.jobs[0].saved.skipReason = "x".repeat(513);
+    expect(() => readQueueState(longSkipReason)).toThrow();
+  });
+
+  it("reads legacy persisted queue JSON that omits outcome, saved.skipped, saved.skipReason, retryCount and cloudStatus", () => {
+    const legacyJson = {
+      version: 1,
+      properties: {},
+      jobs: [
+        {
+          key: jobKey(context, "images"),
+          context,
+          feature: "images",
+          status: "complete",
+          message: "素材与关联已保存",
+          attempts: 1,
+          saved: {
+            properties: {},
+            assets: ["Notes/_local/42/42-image-aaaaaaaaaaaaaaaa.jpg"],
+            files: [
+              {
+                path: "Notes/_local/42/42-image-aaaaaaaaaaaaaaaa.jpg",
+                sha256: "a".repeat(64),
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const restored = readQueueState(legacyJson);
+    expect(restored.jobs).toHaveLength(1);
+    expect(restored.jobs[0].outcome).toBeUndefined();
+    expect(restored.jobs[0].saved?.skipped).toBeUndefined();
+    expect(restored.jobs[0].saved?.skipReason).toBeUndefined();
+    expect(restored.jobs[0].retryCount).toBe(0);
+    expect(restored.jobs[0].cloudStatus).toBe("unknown");
+    expect(jobOutcome(restored.jobs[0])).toBe("collected");
+    expect(jobStateLabel(restored.jobs[0])).toBe("已采集");
   });
 });

@@ -286,14 +286,8 @@ export class PlatformSettingsView {
         const base=this.base(platform);
         if(base==='web'){this.updateFeatures(platform);this.setStatus(platform,'需要重新登录；公开页面仍可直接剪藏。','expired');return;}
         if(base==='wechat'){this.updateFeatures(platform);this.setStatus(platform,'部分文章触发访问验证；公开文章仍可直接采集。','expired');return;}
-        if(this.options.settings.platformEnabled[base]){
-            this.options.settings.platformEnabled[base]=false;
-            this.platformControls.get(base)?.(false);
-            void this.options.save().catch(()=>undefined);
-            this.options.platformChanged(base,false);
-        }
         this.updateFeatures(platform);
-        this.setStatus(platform,'登录已失效，请重新登录；平台已自动关闭。','expired');
+        this.setStatus(platform,'登录已失效，请重新登录。','expired');
     }
     dispose():void {this.alive=false;this.authenticated.clear();this.loginAttempts.clear();for(const p of this.featureUpdates.keys())this.updateFeatures(p as LoginPlatform);for(const [platform] of this.accountRows)this.setStatus(platform,'登录状态待检查，请重新打开设置页。','checking');for(const controller of this.controllers.values())controller.abort();this.controllers.clear();this.accountRows.clear();this.platformControls.clear();}
 }

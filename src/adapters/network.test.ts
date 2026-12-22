@@ -72,6 +72,87 @@ describe("public article redirects", () => {
       resolvePublicUrl("https://v.douyin.com/short/", new AbortController().signal),
     ).resolves.toBe("https://www.douyin.com/video/123?previous_page=app_code_link");
   });
+  it("resolves a b23.tv 302 redirect to a Bilibili target whose HTML body exceeds 300KB without ERR_BUFFER_TOO_LARGE", async () => {
+    const largeHtml = `<html><body>${"a".repeat(320 * 1024)}</body></html>`;
+    sources([
+      {
+        status: 302,
+        headers: { location: "https://www.bilibili.com/video/BV17x411w7KC/" },
+      },
+      {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: Buffer.from(largeHtml),
+      },
+    ]);
+    await expect(
+      resolvePublicUrl("https://b23.tv/abc123", new AbortController().signal),
+    ).resolves.toBe("https://www.bilibili.com/video/BV17x411w7KC/");
+
+    sources([
+      {
+        status: 302,
+        headers: { location: "https://www.bilibili.com/video/BV17x411w7KC/?p=2" },
+      },
+      {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        },
+        body: gzipSync(Buffer.from(largeHtml)),
+      },
+    ]);
+    await expect(
+      resolvePublicUrl("https://b23.tv/gzip300k", new AbortController().signal),
+    ).resolves.toBe("https://www.bilibili.com/video/BV17x411w7KC/?p=2");
+  });
+  it("rejects resolvePublicUrl redirects to private or loopback IPs before connecting to the target", async () => {
+    const privateHostRequests = sources([
+      { status: 302, headers: { location: "https://private.example/secret" } },
+    ]);
+    await expect(
+      resolvePublicUrl("https://b23.tv/private", new AbortController().signal),
+    ).rejects.toThrow("公网");
+    expect(privateHostRequests).toHaveBeenCalledTimes(1);
+
+    privateHostRequests.mockClear();
+    const loopbackRequests = sources([
+      { status: 302, headers: { location: "http://127.0.0.1/admin" } },
+    ]);
+    await expect(
+      resolvePublicUrl("https://b23.tv/loopback", new AbortController().signal),
+    ).rejects.toThrow("公网");
+    expect(loopbackRequests).toHaveBeenCalledTimes(1);
+  });
+  it("rejects resolvePublicUrl redirect chains exceeding 5 hops while allowing 5 hops", async () => {
+    const allowedRequests = sources([
+      { status: 302, headers: { location: "https://b23.tv/hop1" } },
+      { status: 302, headers: { location: "https://b23.tv/hop2" } },
+      { status: 302, headers: { location: "https://b23.tv/hop3" } },
+      { status: 302, headers: { location: "https://b23.tv/hop4" } },
+      { status: 302, headers: { location: "https://www.bilibili.com/video/BV17x411w7KC/" } },
+      { status: 200, headers: { "content-type": "text/html" }, body: "ok" },
+    ]);
+    await expect(
+      resolvePublicUrl("https://b23.tv/hop0", new AbortController().signal),
+    ).resolves.toBe("https://www.bilibili.com/video/BV17x411w7KC/");
+    expect(allowedRequests).toHaveBeenCalledTimes(6);
+
+    allowedRequests.mockClear();
+    const requests = sources([
+      { status: 302, headers: { location: "https://b23.tv/hop1" } },
+      { status: 302, headers: { location: "https://b23.tv/hop2" } },
+      { status: 302, headers: { location: "https://b23.tv/hop3" } },
+      { status: 302, headers: { location: "https://b23.tv/hop4" } },
+      { status: 302, headers: { location: "https://b23.tv/hop5" } },
+      { status: 302, headers: { location: "https://b23.tv/hop6" } },
+    ]);
+    await expect(
+      resolvePublicUrl("https://b23.tv/hop0", new AbortController().signal),
+    ).rejects.toThrow("来源链接或重定向无效");
+    expect(requests).toHaveBeenCalledTimes(6);
+  });
   it("carries only an origin-level Bilibili source hint to subtitle redirects", async () => {
     const requests = sources([
       {

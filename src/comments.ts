@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { readPublicJson } from "./adapters/network";
 import { AuthorizationRequired, type SiteSessions } from "./auth";
 import { standardComments } from './adapters/authenticated-page';
-import { canonicalDouyinVideoUrl } from './adapters/sites';
+import { canonicalDouyinVideoUrl, douyinWorkId } from './adapters/sites';
 import { nowBeijingDateTime, formatBeijingDateTime } from './date-format';
 import { sourcePage } from "./page-source";
+import { RendererScriptError } from "./renderer-script";
 import type { PlatformName } from "./config";
 import { ArticleAccessRequired } from './adapters/extract';
 import { zsxqComments } from './adapters/zsxq';
@@ -129,6 +130,11 @@ export function parseCommentBatch(batch: CommentBatch): SourceComment[] {
         throw new AuthorizationRequired("抖音评论接口要求登录或访问验证");
       throw new Error("抖音评论接口返回异常，可能触发了原站风控，请稍后重试");
     }
+    if (
+      p.comments === null &&
+      (Number(p.total) === 0 || p.has_more === 0 || p.has_more === false)
+    )
+      return [];
     if (!Array.isArray(p.comments))
       throw new Error("抖音评论接口未返回评论列表，可能尚未展开评论或页面仍在加载");
     return p.comments
@@ -268,13 +274,17 @@ export async function collectComments(
     }
   } else {
     const sourceUrls = platform === "douyin"
-      ? [
-          canonicalDouyinVideoUrl(url) || url,
-          (() => {
-            const id = canonicalDouyinVideoUrl(url)?.match(/\/video\/(\d+)$/)?.[1];
-            return id ? `https://www.iesdouyin.com/share/video/${id}/?from_ssr=1` : url;
-          })(),
-        ]
+      ? (() => {
+          const primary = canonicalDouyinVideoUrl(url) || url;
+          const id = douyinWorkId(primary) || douyinWorkId(url);
+          const isNoteLike = /^\/(?:share\/)?(?:note|slides)\//i.test(
+            (() => { try { return new URL(primary).pathname; } catch { return ""; } })(),
+          );
+          const shareFallback = id
+            ? `https://www.iesdouyin.com/share/${isNoteLike ? "note" : "video"}/${id}/?from_ssr=1`
+            : primary;
+          return [primary, shareFallback];
+        })()
       : [url];
     let lastError: unknown;
     for (const sourceUrl of [...new Set(sourceUrls)]) {
@@ -282,6 +292,11 @@ export async function collectComments(
         await sourcePage(sessions, sourceUrl, signal, (batch) => {
           const rows = parseCommentBatch(batch);
           observed = true;
+          if (batch.platform === "douyin") {
+            const total = Number(batch.payload?.total);
+            if (Number.isSafeInteger(total) && total >= 0)
+              reportedTotal = total;
+          }
           for (const row of rows) {
             if (comments.size < limit) comments.set(row.id, row);
           }
@@ -289,10 +304,18 @@ export async function collectComments(
         if (observed) break;
       } catch (error) {
         if (signal.aborted) throw error;
+        if (error instanceof RendererScriptError) throw error;
         lastError = error;
       }
     }
-    if (!observed && lastError instanceof AuthorizationRequired) throw lastError;
+    if (!observed && lastError) {
+      if (lastError instanceof AuthorizationRequired) throw lastError;
+      if (
+        lastError instanceof Error &&
+        !/未返回评论列表/.test(lastError.message)
+      )
+        throw lastError;
+    }
   }
   if (!observed)
     throw new Error(

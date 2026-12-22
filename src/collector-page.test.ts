@@ -3,10 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-const mocks=vi.hoisted(()=>({page:vi.fn(),publicSource:vi.fn(),bilibiliPlan:vi.fn(),resolveUrl:vi.fn(),image:vi.fn(),media:vi.fn(),discover:vi.fn(),runTool:vi.fn(),checkTool:vi.fn(),ytDlpMedia:vi.fn(),transcribe:vi.fn()}));
+const mocks=vi.hoisted(()=>({page:vi.fn(),publicSource:vi.fn(),bilibiliPlan:vi.fn(),resolveUrl:vi.fn(),image:vi.fn(),json:vi.fn(),media:vi.fn(),discover:vi.fn(),runTool:vi.fn(),checkTool:vi.fn(),ytDlpMedia:vi.fn(),transcribe:vi.fn()}));
 vi.mock('./page-source',()=>({sourcePage:mocks.page}));
 vi.mock('./adapters/site-link',()=>({resolveSiteLink:mocks.publicSource,bilibiliVideoPlan:mocks.bilibiliPlan,isBilibiliShortHost:(host:string)=>(host.toLowerCase()==='b23.tv'||host.toLowerCase()==='bili2233.cn')}));
-vi.mock('./adapters/network',()=>({readPublicImage:mocks.image,readPublicJson:vi.fn(),readWebPageResult:vi.fn(),resolvePublicUrl:mocks.resolveUrl,sourceRequestHeaders:vi.fn(async()=>({'User-Agent':'test'}))}));
+vi.mock('./adapters/network',()=>({readPublicImage:mocks.image,readPublicJson:mocks.json,readWebPageResult:vi.fn(),resolvePublicUrl:mocks.resolveUrl,sourceRequestHeaders:vi.fn(async()=>({'User-Agent':'test'}))}));
 vi.mock('./adapters/media-download',()=>({downloadPublicMedia:mocks.media,MediaCandidateUnavailable:class MediaCandidateUnavailable extends Error { readonly code?: string; constructor(message?: string, code?: string) { super(message); if (code) this.code = code; } }}));
 vi.mock('./tools',()=>({discoverVideo:mocks.discover,checkTool:mocks.checkTool,runTool:mocks.runTool,downloadMediaWithYtDlp:mocks.ytDlpMedia,downloadYouTubeMedia:vi.fn()}));
 vi.mock('./transcription',()=>({transcribe:mocks.transcribe}));
@@ -20,7 +20,7 @@ import type { MaterialStore } from './storage';
 const context:TaskContext={taskId:42,bindingScope:'a'.repeat(64),sourceUrl:'https://example.com/private',contentVersion:'1',notePath:'收藏/文章.md',daily:false};
 let temporary='';
 beforeEach(async()=>{
-    vi.clearAllMocks();mocks.publicSource.mockReset();mocks.bilibiliPlan.mockReset();mocks.resolveUrl.mockReset();mocks.discover.mockReset();mocks.media.mockReset();mocks.runTool.mockReset();mocks.ytDlpMedia.mockReset();mocks.transcribe.mockReset();temporary=await fs.mkdtemp(path.join(os.tmpdir(),'clip2md-page-test-'));
+    vi.clearAllMocks();mocks.publicSource.mockReset();mocks.bilibiliPlan.mockReset();mocks.resolveUrl.mockReset();mocks.json.mockReset();mocks.discover.mockReset();mocks.media.mockReset();mocks.runTool.mockReset();mocks.ytDlpMedia.mockReset();mocks.transcribe.mockReset();temporary=await fs.mkdtemp(path.join(os.tmpdir(),'clip2md-page-test-'));
     mocks.publicSource.mockResolvedValue({content:{title:'来源',markdown:''}});
     mocks.page.mockResolvedValue({url:context.sourceUrl,html:'<title>私有正文</title><main><p>这是登录后显示的正文内容。</p></main>',videos:[]});
 });
@@ -177,9 +177,14 @@ describe('local authenticated capture',()=>{
             expect.objectContaining({url:expect.any(String)}),
         );
     });
-    it('skips a Douyin gallery from a short link without resolving video media',async()=>{
+    it('skips a genuine Douyin /note/<id> gallery with skipped metadata and skipReason without resolving video media',async()=>{
         const douyin={...context,sourceUrl:'https://www.douyin.com/note/7698659081447329050'};
-        await expect(collect(douyin,'video',normalizeSettings({}),{} as never,store(),new AbortController().signal,()=>{})).resolves.toMatchObject({body:expect.stringContaining('图文作品不含视频')});
+        await expect(collect(douyin,'video',normalizeSettings({}),{} as never,store(),new AbortController().signal,()=>{})).resolves.toMatchObject({
+            assets:[],
+            skipped:true,
+            skipReason:'抖音图文作品不含视频，已跳过视频采集。',
+            body:expect.stringContaining('图文作品不含视频'),
+        });
         expect(mocks.publicSource).not.toHaveBeenCalled();
         expect(mocks.discover).not.toHaveBeenCalled();
         expect(mocks.ytDlpMedia).not.toHaveBeenCalled();
@@ -187,13 +192,18 @@ describe('local authenticated capture',()=>{
     it('treats an image-only Douyin result as a gallery even if task metadata requested video',async()=>{
         const douyin={...context,sourceUrl:'https://www.douyin.com/video/7698659081447329050'};
         mocks.publicSource.mockResolvedValue({content:{title:'抖音图文',markdown:'',image_urls:['https://p.douyinpic.com/image.webp']}});
-        await expect(collect(douyin,'video',normalizeSettings({}),{} as never,store(),new AbortController().signal,()=>{})).resolves.toMatchObject({body:expect.stringContaining('图文作品不含视频')});
+        await expect(collect(douyin,'video',normalizeSettings({}),{} as never,store(),new AbortController().signal,()=>{})).resolves.toMatchObject({
+            assets:[],
+            skipped:true,
+            skipReason:'抖音图文作品不含视频，已跳过视频采集。',
+            body:expect.stringContaining('图文作品不含视频'),
+        });
         expect(mocks.discover).not.toHaveBeenCalled();
         expect(mocks.ytDlpMedia).not.toHaveBeenCalled();
     });
-    it('recognizes a short-link Douyin gallery from completed image assets without invoking video tools',async()=>{
+    it('skips a short-link Douyin gallery once resolved to /note/<id> without invoking video tools',async()=>{
         const douyin={...context,sourceUrl:'https://v.douyin.com/F_BIRaeLwvQ/'};
-        mocks.publicSource.mockResolvedValue({content:{title:'抖音图文',markdown:'正文',image_urls:['https://p.douyinpic.com/image.webp']}});
+        mocks.resolveUrl.mockResolvedValue('https://www.douyin.com/note/7698659081447329050');
         await expect(collect(
             douyin,
             'video',
@@ -203,10 +213,115 @@ describe('local authenticated capture',()=>{
             new AbortController().signal,
             ()=>{},
             ['aa/_local/16137/16137-image-83d301c347b2019f.webp'],
-        )).resolves.toMatchObject({body:expect.stringContaining('抖音图文作品不含视频')});
+        )).resolves.toMatchObject({
+            assets:[],
+            skipped:true,
+            skipReason:'抖音图文作品不含视频，已跳过视频采集。',
+            body:expect.stringContaining('抖音图文作品不含视频'),
+        });
+        expect(mocks.resolveUrl).toHaveBeenCalledWith('https://v.douyin.com/F_BIRaeLwvQ/',expect.any(AbortSignal));
         expect(mocks.publicSource).not.toHaveBeenCalled();
         expect(mocks.discover).not.toHaveBeenCalled();
         expect(mocks.ytDlpMedia).not.toHaveBeenCalled();
+    });
+    it('does not misclassify a Douyin /video/<id> with an existing cover image as a gallery and still captures video',async()=>{
+        const douyin={...context,sourceUrl:'https://www.douyin.com/video/7698659081447329050'};
+        mocks.publicSource.mockResolvedValue({
+            content:{title:'抖音视频',markdown:'',image_urls:['https://p.douyinpic.com/cover.webp']},
+            detectedMedia:'video',
+            media:{url:'https://v.douyinvod.com/video.mp4',alternatives:[]},
+        });
+        mocks.media.mockResolvedValue({path:'/fixture/video.mp4',extension:'mp4',bytes:100,sha256:'fixture'});
+        const material=store();
+        const result=await collect(
+            douyin,
+            'video',
+            normalizeSettings({}),
+            {targetFor:()=> 'douyin',authorizedCookies:vi.fn(async()=>[])} as never,
+            material,
+            new AbortController().signal,
+            ()=>{},
+            ['aa/_local/16137/16137-image-83d301c347b2019f.webp'],
+        );
+        expect(result.skipped).toBeUndefined();
+        expect(result.assets).toEqual(['资料/图片.png']);
+        expect(mocks.publicSource).toHaveBeenCalledWith('https://www.douyin.com/video/7698659081447329050',expect.any(AbortSignal),true);
+        expect(material.media).toHaveBeenCalledWith(douyin,'video',expect.objectContaining({extension:'mp4'}),expect.any(AbortSignal));
+    });
+    it('reuses an existing disk-saved Douyin MP4 found via store.listTaskAssets instead of misclassifying or skipping',async()=>{
+        const douyin={...context,sourceUrl:'https://www.douyin.com/video/7698659081447329050'};
+        const diskVideo='收藏/_local/42/42-video-0123456789abcdef.mp4';
+        const material={
+            ...store(),
+            listTaskAssets:vi.fn(()=>['收藏/_local/42/42-image-83d301c347b2019f.webp',diskVideo]),
+        } as unknown as MaterialStore;
+        const result=await collect(
+            douyin,
+            'video',
+            normalizeSettings({}),
+            {} as never,
+            material,
+            new AbortController().signal,
+            ()=>{},
+            ['收藏/_local/42/42-image-83d301c347b2019f.webp'],
+        );
+        expect(result.skipped).toBeUndefined();
+        expect(result.assets).toEqual([diskVideo]);
+        expect(result.body).toContain('42-video-0123456789abcdef.mp4');
+        expect(mocks.publicSource).not.toHaveBeenCalled();
+        expect(mocks.discover).not.toHaveBeenCalled();
+        expect(mocks.ytDlpMedia).not.toHaveBeenCalled();
+    });
+    it('resolves b23.tv short links once via io.resolve before io.page and extracts view.pic cover',async()=>{
+        const { resolveSiteLink: realResolveSiteLink } = await vi.importActual<typeof import('./adapters/site-link')>('./adapters/site-link');
+        const io={
+            resolve:vi.fn(async()=> 'https://www.bilibili.com/video/BV17x411w7KC/'),
+            page:vi.fn(),
+            json:vi.fn()
+                .mockResolvedValueOnce({
+                    code:0,
+                    data:{
+                        bvid:'BV17x411w7KC',
+                        cid:1,
+                        title:'B站短链视频',
+                        pic:'http://i0.hdslb.com/bfs/archive/cover.jpg',
+                        pages:[{page:1,cid:1,duration:10}],
+                    },
+                })
+                .mockResolvedValueOnce({code:0,data:{cid:1,subtitle:{subtitles:[]}}})
+                .mockResolvedValueOnce({
+                    code:0,
+                    data:{cid:1,dash:{audio:[{bandwidth:64000,baseUrl:'https://upos-sz-mirrorcos.bilivideo.com/audio.m4s'}]}},
+                }),
+        };
+        const resolved=await realResolveSiteLink('https://b23.tv/abc123',new AbortController().signal,false,io);
+        expect(io.resolve).toHaveBeenCalledTimes(1);
+        expect(io.resolve).toHaveBeenCalledWith('https://b23.tv/abc123',expect.any(AbortSignal));
+        expect(io.page).not.toHaveBeenCalled();
+        expect(resolved.content.image_urls).toEqual(['https://i0.hdslb.com/bfs/archive/cover.jpg']);
+
+        const shortBili={...context,sourceUrl:'https://b23.tv/abc123'};
+        const pngBytes=new Uint8Array([137,80,78,71,13,10,26,10]).buffer;
+        mocks.resolveUrl.mockResolvedValue('https://www.bilibili.com/video/BV17x411w7KC/');
+        mocks.publicSource.mockResolvedValue({content:{title:'B站短链视频',markdown:''}});
+        mocks.json.mockResolvedValue({code:0,data:{pic:'http://i0.hdslb.com/bfs/archive/cover.jpg'}});
+        mocks.image.mockResolvedValue({arrayBuffer:pngBytes,headers:{'content-type':'image/png'}});
+        const material=store();
+        const captured=await collect(shortBili,'images',normalizeSettings({}),{} as never,material,new AbortController().signal,()=>{});
+        expect(mocks.resolveUrl).toHaveBeenCalledTimes(1);
+        expect(mocks.publicSource).toHaveBeenCalledWith('https://www.bilibili.com/video/BV17x411w7KC/',expect.any(AbortSignal),true);
+        expect(mocks.image).toHaveBeenCalledWith('https://i0.hdslb.com/bfs/archive/cover.jpg',expect.any(AbortSignal),'https://www.bilibili.com/video/BV17x411w7KC/');
+        expect(captured.skipped).toBeUndefined();
+        expect(captured.assets).toEqual(['资料/图片.png']);
+    });
+    it('throws a retryable error instead of silently skipping when a non-Opus Bilibili video has no cover URL',async()=>{
+        const bili={...context,sourceUrl:'https://b23.tv/missing-cover'};
+        mocks.resolveUrl.mockResolvedValue('https://www.bilibili.com/video/BV17x411w7KC/');
+        mocks.publicSource.mockResolvedValue({content:{title:'无封面视频',markdown:''}});
+        mocks.json.mockResolvedValue({code:0,data:{}});
+        await expect(
+            collect(bili,'images',normalizeSettings({}),{} as never,store(),new AbortController().signal,()=>{}),
+        ).rejects.toThrow('未能获取到 B 站封面图链接，请稍后重试');
     });
     it('downloads an authenticated X signed MP4 returned by yt-dlp',async()=>{
         const x={...context,sourceUrl:'https://x.com/OpenAIDevs/status/1790807033836707947'};

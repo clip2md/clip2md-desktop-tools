@@ -84,4 +84,41 @@ describe('body media template collection', () => {
         expect(collectMock).not.toHaveBeenCalled();
         expect(values.local_media).toBeUndefined();
     });
+    it('preserves already-collected values such as local_media when a subsequent feature throws and still writes them back', async () => {
+        const p = fixture();
+        p.settings.platforms.bilibili.images = false;
+        const logger = { log: vi.fn() };
+        Object.assign(p, { logger });
+        collectMock.mockImplementation(async (_context, feature) => {
+            if (feature === 'video') {
+                return { properties: {}, assets: ['素材/视频.mp4'], body: '' };
+            }
+            if (feature === 'comments') {
+                throw new Error('评论接口临时超时');
+            }
+            return { properties: {}, assets: [], body: '' };
+        });
+        const values = await p['collectTemplateValues'](context, ['local_assets', 'local_media'], new AbortController().signal);
+        expect(collectMock.mock.calls.map(call => call[1])).toEqual(['video', 'comments']);
+        expect(values.local_media).toEqual(['素材/视频.mp4']);
+        expect(values.local_assets).toEqual(['素材/视频.mp4']);
+        expect(p['writeValues']).toHaveBeenCalledWith(context, values);
+        expect(logger.log).toHaveBeenCalledWith(
+            'template_values.partial_failure',
+            expect.objectContaining({ taskId: context.taskId, feature: 'comments' }),
+            'warn',
+            undefined,
+            expect.any(Error),
+        );
+    });
+    it('rethrows as an Error and skips writeValues when no requested feature succeeds', async () => {
+        const p = fixture();
+        p.settings.platforms.bilibili.images = false;
+        p.settings.platforms.bilibili.comments = false;
+        collectMock.mockRejectedValue('视频下载失败字符串');
+        await expect(
+            p['collectTemplateValues'](context, ['local_media'], new AbortController().signal),
+        ).rejects.toThrow('视频下载失败字符串');
+        expect(p['writeValues']).not.toHaveBeenCalled();
+    });
 });

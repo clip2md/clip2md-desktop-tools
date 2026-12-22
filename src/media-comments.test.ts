@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertFFmpegCapabilities,
   parseVideoPlan,
@@ -6,10 +6,31 @@ import {
   executablePath,
   runTool,
 } from "./tools";
-import { parseCommentBatch, renderComments, signBilibili } from "./comments";
+import { AuthorizationRequired, type SiteSessions } from "./auth";
+import { canonicalDouyinVideoUrl, douyinWorkId } from "./adapters/sites";
+import {
+  collectComments,
+  parseCommentBatch,
+  renderComments,
+  signBilibili,
+  type CommentBatch,
+} from "./comments";
+import { RendererScriptError } from "./renderer-script";
+import { sourcePage } from "./page-source";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+
+vi.mock("./page-source", () => ({
+  sourcePage: vi.fn(),
+}));
+
+const mockedSourcePage = vi.mocked(sourcePage);
+const dummySessions = {} as SiteSessions;
+
+afterEach(() => {
+  mockedSourcePage.mockReset();
+});
 const source = "https://www.bilibili.com/video/BV1234567890";
 const video = {
   url: "https://media.example.test/video.mp4",
@@ -171,5 +192,207 @@ describe("source-bound first-level comments", () => {
   it("builds a stable WBI query and removes forbidden signing characters", () => {
     const signed = signBilibili({ oid: "42", note: "a!'()*" }, "key", 1);
     expect(signed).toMatch(/^note=a&oid=42&wts=1&w_rid=[a-f0-9]{32}$/);
+  });
+  it("accepts a verified zero-comment Douyin payload as an empty comment list without failing", async () => {
+    const workId = "7400000000000000001";
+    const batch: CommentBatch = {
+      platform: "douyin",
+      workId,
+      url: `https://www.douyin.com/aweme/v1/web/comment/list/?aweme_id=${workId}`,
+      payload: { status_code: 0, comments: null, total: 0, has_more: 0 },
+    };
+    expect(parseCommentBatch(batch)).toEqual([]);
+    expect(() =>
+      parseCommentBatch({
+        ...batch,
+        payload: { status_code: 0, comments: null, total: 3, has_more: 1 },
+      }),
+    ).toThrow("未返回评论列表");
+    mockedSourcePage.mockImplementationOnce(
+      async (_sessions, url, _signal, onCommentBatch) => {
+        onCommentBatch?.(batch);
+        return { url, html: "", videos: [], audios: [] };
+      },
+    );
+    const result = await collectComments(
+      `https://www.douyin.com/video/${workId}`,
+      "douyin",
+      20,
+      dummySessions,
+      new AbortController().signal,
+    );
+    expect(result.comments).toEqual([]);
+    expect(result.reportedTotal).toBe(0);
+    expect(mockedSourcePage).toHaveBeenCalledTimes(1);
+    expect(mockedSourcePage).toHaveBeenCalledWith(
+      dummySessions,
+      `https://www.douyin.com/video/${workId}`,
+      expect.any(AbortSignal),
+      expect.any(Function),
+    );
+  });
+  it("accepts and parses Douyin /slides/<id> URLs for comment extraction", async () => {
+    const workId = "7400000000000000002";
+    const slidesUrl = `https://www.douyin.com/slides/${workId}?from=share`;
+    expect(douyinWorkId(slidesUrl)).toBe(workId);
+    expect(canonicalDouyinVideoUrl(slidesUrl)).toBe(
+      `https://www.douyin.com/slides/${workId}`,
+    );
+    expect(
+      canonicalDouyinVideoUrl(`https://www.iesdouyin.com/share/slides/${workId}/`),
+    ).toBe(`https://www.douyin.com/slides/${workId}`);
+    mockedSourcePage.mockImplementationOnce(
+      async (_sessions, url, _signal, onCommentBatch) => {
+        onCommentBatch?.({
+          platform: "douyin",
+          workId,
+          url: `https://www.douyin.com/aweme/v1/web/comment/list/?aweme_id=${workId}`,
+          payload: {
+            status_code: 0,
+            total: 1,
+            has_more: 0,
+            comments: [
+              {
+                cid: "c-slide-1",
+                aweme_id: workId,
+                text: "图文轮播评论",
+                user: { nickname: "轮播用户" },
+                digg_count: 5,
+              },
+            ],
+          },
+        });
+        return { url, html: "", videos: [], audios: [] };
+      },
+    );
+    const result = await collectComments(
+      slidesUrl,
+      "douyin",
+      20,
+      dummySessions,
+      new AbortController().signal,
+    );
+    expect(mockedSourcePage).toHaveBeenCalledTimes(1);
+    expect(mockedSourcePage).toHaveBeenCalledWith(
+      dummySessions,
+      `https://www.douyin.com/slides/${workId}`,
+      expect.any(AbortSignal),
+      expect.any(Function),
+    );
+    expect(result.reportedTotal).toBe(1);
+    expect(result.comments).toEqual([
+      expect.objectContaining({
+        id: "c-slide-1",
+        author: "轮播用户",
+        text: "图文轮播评论",
+        likes: 5,
+      }),
+    ]);
+    mockedSourcePage.mockReset();
+    mockedSourcePage
+      .mockImplementationOnce(async (_sessions, url) => ({
+        url,
+        html: "",
+        videos: [],
+        audios: [],
+      }))
+      .mockImplementationOnce(async (_sessions, url, _signal, onCommentBatch) => {
+        onCommentBatch?.({
+          platform: "douyin",
+          workId,
+          url: `https://www.iesdouyin.com/aweme/v1/web/comment/list/?aweme_id=${workId}`,
+          payload: {
+            status_code: 0,
+            total: 1,
+            has_more: 0,
+            comments: [
+              {
+                cid: "c-slide-fallback",
+                aweme_id: workId,
+                text: "分享页回退评论",
+                user: { nickname: "回退用户" },
+                digg_count: 2,
+              },
+            ],
+          },
+        });
+        return { url, html: "", videos: [], audios: [] };
+      });
+    const fallbackResult = await collectComments(
+      slidesUrl,
+      "douyin",
+      20,
+      dummySessions,
+      new AbortController().signal,
+    );
+    expect(mockedSourcePage).toHaveBeenNthCalledWith(
+      1,
+      dummySessions,
+      `https://www.douyin.com/slides/${workId}`,
+      expect.any(AbortSignal),
+      expect.any(Function),
+    );
+    expect(mockedSourcePage).toHaveBeenNthCalledWith(
+      2,
+      dummySessions,
+      `https://www.iesdouyin.com/share/note/${workId}/?from_ssr=1`,
+      expect.any(AbortSignal),
+      expect.any(Function),
+    );
+    expect(fallbackResult.comments).toEqual([
+      expect.objectContaining({
+        id: "c-slide-fallback",
+        text: "分享页回退评论",
+      }),
+    ]);
+  });
+  it("preserves RendererScriptError without retrying or swallowing into a generic empty-comment error", async () => {
+    const scriptError = new RendererScriptError(
+      "douyin.requestComments",
+      "ReferenceError",
+      "__name is not defined",
+    );
+    mockedSourcePage.mockRejectedValueOnce(scriptError);
+    const failure = await collectComments(
+      "https://www.douyin.com/video/7400000000000000003",
+      "douyin",
+      20,
+      dummySessions,
+      new AbortController().signal,
+    ).catch((error: unknown) => error);
+    expect(failure).toBe(scriptError);
+    expect(failure).toBeInstanceOf(RendererScriptError);
+    expect((failure as Error).message).not.toContain("原站页面未返回可核验的评论");
+    expect(mockedSourcePage).toHaveBeenCalledTimes(1);
+  });
+  it("preserves AuthorizationRequired thrown during sourcePage instead of swallowing it", async () => {
+    const authError = new AuthorizationRequired(
+      "抖音原站出现验证码或访问验证，请在登录窗口完成验证后重试",
+    );
+    mockedSourcePage.mockRejectedValue(authError);
+    const failure = await collectComments(
+      "https://www.douyin.com/video/7400000000000000004",
+      "douyin",
+      20,
+      dummySessions,
+      new AbortController().signal,
+    ).catch((error: unknown) => error);
+    expect(failure).toBe(authError);
+    expect(failure).toBeInstanceOf(AuthorizationRequired);
+    expect((failure as Error).message).not.toContain("原站页面未返回可核验的评论");
+  });
+  it("preserves concrete network errors thrown during sourcePage instead of swallowing them", async () => {
+    const networkError = new Error("net::ERR_CONNECTION_RESET");
+    mockedSourcePage.mockRejectedValue(networkError);
+    const failure = await collectComments(
+      "https://www.douyin.com/video/7400000000000000005",
+      "douyin",
+      20,
+      dummySessions,
+      new AbortController().signal,
+    ).catch((error: unknown) => error);
+    expect(failure).toBe(networkError);
+    expect((failure as Error).message).toBe("net::ERR_CONNECTION_RESET");
+    expect((failure as Error).message).not.toContain("原站页面未返回可核验的评论");
   });
 });

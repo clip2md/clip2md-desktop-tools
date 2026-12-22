@@ -29,6 +29,8 @@ export interface CollectionResult {
     body: string;
     failures?: string[];
     imageReplacements?: Record<string,string>;
+    skipped?: boolean;
+    skipReason?: string;
 }
 /** The source file is valid, but contains no audio stream to transcribe. */
 export class LocalMediaNoAudio extends Error {
@@ -182,17 +184,86 @@ function isExpiredMediaError(error: unknown): boolean {
 }
 const VIDEO_ASSET = /\.(?:mp4|m4v|mkv|webm|mov|ogv|mpeg|mpg|3gp|m3u8|ts|flv)$/i;
 const AUDIO_ASSET = /\.(?:mp3|m4a|wav|ogg|oga|flac|opus|aac)$/i;
-const IMAGE_ASSET = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif)$/i;
 function isLocalVideoAsset(file: string): boolean {
     return VIDEO_ASSET.test(file) && !/[-_./]audio-/i.test(file);
 }
-function isDouyinGallerySource(value: string, result?: SiteResult): boolean {
+function isKnownShortHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return (
+        isBilibiliShortHost(host) ||
+        host === "v.douyin.com" ||
+        host.endsWith(".v.douyin.com") ||
+        host === "xhslink.com" ||
+        host.endsWith(".xhslink.com") ||
+        host === "xhslink.cn" ||
+        host.endsWith(".xhslink.cn")
+    );
+}
+function isDouyinGalleryPath(value: string): boolean {
     try {
-        if (/^\/(?:share\/)?(?:note|article)\//.test(new URL(value).pathname)) return true;
-    } catch { /* Fall back to resolved content. */ }
-    return !!result && !result.media &&
-        (!!result.content.image_urls?.length ||
-            /!\[[^\]]*\]\(https?:\/\/[^\s)]+\)/.test(result.content.markdown));
+        return /^\/(?:share\/)?(?:note|article|slides)\//.test(new URL(value).pathname);
+    } catch {
+        return false;
+    }
+}
+async function resolveCanonicalUrl(
+    context: TaskContext,
+    platform: ReturnType<typeof platformFor>,
+    signal: AbortSignal,
+): Promise<string> {
+    if (context.resolvedUrl) {
+        try {
+            const parsed = new URL(context.resolvedUrl);
+            if (["https:", "http:"].includes(parsed.protocol) && !isKnownShortHost(parsed.hostname)) {
+                const candidate = platform === "douyin"
+                    ? canonicalDouyinVideoUrl(parsed.href) || parsed.href
+                    : parsed.href;
+                const resolvedSite = localSite(candidate);
+                if (!resolvedSite || resolvedSite === platform)
+                    return candidate;
+            }
+        } catch { /* Fall back to sourceUrl resolution. */ }
+    }
+    let source = context.sourceUrl;
+    if (platform === "douyin")
+        source = canonicalDouyinVideoUrl(source) || source;
+    try {
+        const host = new URL(source).hostname;
+        if (isKnownShortHost(host)) {
+            const resolved = await resolvePublicUrl(source, signal);
+            if (typeof resolved === "string" && resolved) {
+                const targetSite = localSite(resolved);
+                if (platform === "bilibili" && targetSite !== "bilibili")
+                    throw new Error("站点分享链接跳转到其他来源，未提取视频");
+                if (
+                    ["douyin", "xiaohongshu"].includes(platform) &&
+                    targetSite &&
+                    targetSite !== platform
+                )
+                    throw new Error("站点分享链接跳转到其他来源，未提取正文");
+                return platform === "douyin"
+                    ? canonicalDouyinVideoUrl(resolved) || resolved
+                    : resolved;
+            }
+        }
+    } catch (error) {
+        signal.throwIfAborted();
+        if (
+            error instanceof Error &&
+            /公网|来源链接或重定向无效|站点分享链接跳转到其他来源/.test(error.message)
+        )
+            throw error;
+        // Keep the original URL so downstream site adapters can still resolve via page fallback.
+    }
+    return source;
+}
+function isDouyinGallerySource(value: string, result?: SiteResult): boolean {
+    if (isDouyinGalleryPath(value)) return true;
+    if (!result || result.media || result.detectedMedia === "video") return false;
+    return (
+        !!result.content.image_urls?.length ||
+        /!\[[^\]]*\]\(https?:\/\/[^\s)]+\)/.test(result.content.markdown)
+    );
 }
 async function refreshDouyinMedia(
     context: TaskContext,
@@ -448,7 +519,14 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
     }
     if(platform==='taobao' && !['metadata','article','images'].includes(feature))
         return {properties:{},assets:[],body:''};
-    const isBilibiliOpus = platform === "bilibili" && /^\/opus\/[A-Za-z0-9]+(?:\/|$)/.test(new URL(context.sourceUrl).pathname);
+    const canonicalUrl = await resolveCanonicalUrl(context, platform, signal);
+    const effectiveContext: TaskContext = canonicalUrl === context.sourceUrl
+        ? context
+        : { ...context, sourceUrl: canonicalUrl };
+    const diskAssets = typeof (store as unknown as { listTaskAssets?: unknown }).listTaskAssets === "function"
+        ? store.listTaskAssets(context)
+        : [];
+    const isBilibiliOpus = platform === "bilibili" && /^\/opus\/[A-Za-z0-9]+(?:\/|$)/.test(new URL(canonicalUrl).pathname);
     const assets: string[] = [];
     const failures:string[]=[];
     let properties: LocalProperties = {};
@@ -457,19 +535,32 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
     let mediaProxy: ResolverProxy | undefined;
     let checkpoint = "", checkpointComplete = false;
     try {
-        if (isBilibiliOpus && feature === "video")
-            return { properties: {}, assets: [], body: "> B站 Opus 是图文动态，未提供可下载视频，已跳过视频采集。" };
-        if (isBilibiliOpus && feature === "comments")
-            return { properties: {}, assets: [], body: "> B站 Opus 图文动态暂不提供本地评论接口，已跳过评论采集。" };
-        if (feature === "comments" && platform === "zhihu" && /\/question\/[1-9]\d*(?:\/|$)/.test(new URL(context.sourceUrl).pathname) && !/\/answer\//.test(new URL(context.sourceUrl).pathname))
-            return { properties: {}, assets: [], body: "> 知乎问题页没有稳定的独立评论接口，已跳过评论采集；回答页仍可采集评论。" };
-        if (feature === "video" && platform === "douyin" && isDouyinGallerySource(context.sourceUrl))
-            return { properties: {}, assets: [], body: "> 抖音图文作品不含视频，已跳过视频采集。" };
-        if (feature === "video" && platform === "douyin" &&
-            !existingAssets.some(isLocalVideoAsset))
-            if (isDouyinGallerySource(context.sourceUrl) ||
-                existingAssets.some(file => IMAGE_ASSET.test(file)))
-            return { properties: {}, assets: [], body: "> 抖音图文作品不含视频，已跳过视频采集。" };
+        if (isBilibiliOpus && feature === "video") {
+            const skipReason = "B站 Opus 是图文动态，未提供可下载视频，已跳过视频采集。";
+            return { properties: {}, assets: [], body: `> ${skipReason}`, skipped: true, skipReason };
+        }
+        if (isBilibiliOpus && feature === "comments") {
+            const skipReason = "B站 Opus 图文动态暂不提供本地评论接口，已跳过评论采集。";
+            return { properties: {}, assets: [], body: `> ${skipReason}`, skipped: true, skipReason };
+        }
+        if (feature === "comments" && platform === "zhihu" && /\/question\/[1-9]\d*(?:\/|$)/.test(new URL(canonicalUrl).pathname) && !/\/answer\//.test(new URL(canonicalUrl).pathname)) {
+            const skipReason = "知乎问题页没有稳定的独立评论接口，已跳过评论采集；回答页仍可采集评论。";
+            return { properties: {}, assets: [], body: `> ${skipReason}`, skipped: true, skipReason };
+        }
+        if (feature === "video") {
+            const savedVideos = [...new Set([...existingAssets, ...diskAssets])].filter(isLocalVideoAsset);
+            if (savedVideos.length > 0 && platform === "douyin") {
+                return {
+                    properties: {},
+                    assets: savedVideos,
+                    body: savedVideos.map((file) => `![](</${file.split("/").map(encodeURIComponent).join("/")}>)`).join("\n\n"),
+                };
+            }
+        }
+        if (feature === "video" && platform === "douyin" && isDouyinGallerySource(canonicalUrl)) {
+            const skipReason = "抖音图文作品不含视频，已跳过视频采集。";
+            return { properties: {}, assets: [], body: `> ${skipReason}`, skipped: true, skipReason };
+        }
         progress("正在获取来源");
         if (feature === "subtitles") {
             const existingVideo = existingAssets.find((file) => /\.(?:mp4|m4v|mkv|webm|mov|ogv|mpeg|mpg|mp3|m4a|wav|ogg|oga|flac|opus|aac|3gp|m3u8|ts|flv)$/i.test(file));
@@ -501,20 +592,22 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
         }
         let detected: SiteResult | undefined;
         if (feature === 'article' || (feature === 'video' && (platform === 'douyin' || platform === 'xiaohongshu' || !['bilibili','douyin','xiaohongshu','youtube'].includes(platform))))
-            detected = await resolveSource(context, sessions, signal);
+            detected = await resolveSource(effectiveContext, sessions, signal);
         else if (feature === 'images') {
             try {
-                detected = await resolveSource(context, sessions, signal);
+                detected = await resolveSource(effectiveContext, sessions, signal);
             }
             catch (error) {
-                const existingVideo = existingAssets.find(isLocalVideoAsset);
+                const existingVideo = [...new Set([...existingAssets, ...diskAssets])].find(isLocalVideoAsset);
                 if (existingVideo)
                     return await saveVideoCover(context, existingVideo, settings, store, signal);
                 throw error;
             }
         }
-        if (feature === "video" && platform === "douyin" && isDouyinGallerySource(context.sourceUrl, detected))
-            return { properties: detected ? metadata(detected.content) : {}, assets: [], body: "> 抖音图文作品不含视频，已跳过视频采集。" };
+        if (feature === "video" && platform === "douyin" && isDouyinGallerySource(canonicalUrl, detected)) {
+            const skipReason = "抖音图文作品不含视频，已跳过视频采集。";
+            return { properties: detected ? metadata(detected.content) : {}, assets: [], body: `> ${skipReason}`, skipped: true, skipReason };
+        }
         if(feature==='article' || (feature==='video' && detected && !detected.media && !['bilibili','douyin','xiaohongshu','youtube'].includes(platform))) {
             const result=detected!;
             const article=await saveArticle(context,result,settings,store,signal);
@@ -527,7 +620,8 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
             // An XHS gallery is a complete source with an image payload and no
             // video stream. A missing stream is only an authorization failure
             // when the source itself identifies the note as a video.
-            body = "> 小红书图集不含视频，已跳过视频采集。";
+            const skipReason = "小红书图集不含视频，已跳过视频采集。";
+            return { properties: metadata(detected.content), assets: [], body: `> ${skipReason}`, skipped: true, skipReason };
         }
         else if(feature==='video' && detected?.media && platform !== "twitter") {
             directory=await store.cache(context);
@@ -557,7 +651,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                 if (signal.aborted || platform !== "douyin" || !isExpiredMediaError(error))
                     throw error;
                 progress("抖音媒体签名已失效，正在重新载入原站");
-                const refreshed = await refreshDouyinMedia(context, sessions, signal);
+                const refreshed = await refreshDouyinMedia(effectiveContext, sessions, signal);
                 if (!refreshed?.media) throw error;
                 detected = refreshed;
                 try {
@@ -566,7 +660,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     if (!isExpiredMediaError(refreshedError))
                         throw refreshedError;
                     progress("刷新后的抖音媒体仍被拒绝，改用本地 yt-dlp");
-                    return await collectWithYtDlp(context, settings, sessions, store, signal, progress, refreshed.content);
+                    return await collectWithYtDlp(effectiveContext, settings, sessions, store, signal, progress, refreshed.content);
                 }
             }
             const file=await store.media(context,detected.detectedMedia==='video'||platform==='douyin'?'video':'audio',media,signal);
@@ -582,17 +676,21 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
         else if (feature === "comments") {
             let result;
             try {
-                result = await collectComments(context.sourceUrl, platform, settings.commentLimit, sessions, signal);
+                result = await collectComments(canonicalUrl, platform, settings.commentLimit, sessions, signal);
             }
             catch (error) {
                 if (platform === "zhihu" &&
                     error instanceof Error &&
-                    /原站页面未返回可核验的评论/.test(error.message))
+                    /原站页面未返回可核验的评论/.test(error.message)) {
+                    const skipReason = "知乎原站未返回可核验的评论数据，已正常跳过评论采集；这不表示登录失效。";
                     return {
                         properties: {},
                         assets: [],
-                        body: "> 知乎原站未返回可核验的评论数据，已正常跳过评论采集；这不表示登录失效。",
+                        body: `> ${skipReason}`,
+                        skipped: true,
+                        skipReason,
                     };
+                }
                 throw error;
             }
             const title=(context.noteTitle||context.sourceTitle||`剪藏 ${context.taskId}`).replace(/[\r\n]/g,' ');
@@ -604,7 +702,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
         }
         else if (feature === "video" && platform !== "xiaoyuzhou") {
             directory = await store.cache(context);
-            let sourceUrl = platform === "douyin" ? (canonicalDouyinVideoUrl(context.sourceUrl) || context.sourceUrl) : context.sourceUrl;
+            let sourceUrl = platform === "douyin" ? (canonicalDouyinVideoUrl(canonicalUrl) || canonicalUrl) : canonicalUrl;
             if (platform === "bilibili" && isBilibiliShortHost(new URL(sourceUrl).hostname)) {
                 const resolved = await resolvePublicUrl(sourceUrl, signal);
                 if (localSite(resolved) !== "bilibili")
@@ -1159,7 +1257,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
             body = `[视频原件](</${file.split('/').map(encodeURIComponent).join('/')}>)`;
         }
         else {
-            const result = await resolveSource(context, sessions, signal);
+            const result = detected ?? await resolveSource(effectiveContext, sessions, signal);
             properties = metadata(result.content);
             if (feature === "metadata")
                 body = Object.entries(properties)
@@ -1213,8 +1311,8 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     }
                     const video = existingAssets.find((file) => /\.(?:mp4|m4v|mkv|webm|mov|ogv|mpeg|mpg|mp3|m4a|wav|ogg|oga|flac|opus|aac|3gp|m3u8|ts|flv)$/i.test(file));
                     if (!video) {
-                        body = "> 原站未检测到可用音视频，已跳过字幕采集。";
-                        return { properties, assets, body };
+                        const skipReason = "原站未检测到可用音视频，已跳过字幕采集。";
+                        return { properties, assets, body: `> ${skipReason}`, skipped: true, skipReason };
                     }
                     directory = await store.cache(context);
                     await checkTool("ffmpeg", settings, directory, signal);
@@ -1249,13 +1347,16 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                         ...result.content.markdown.matchAll(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/g),
                     ].map((m) => m[1]).concat(result.content.image_urls || [])),
                 ].slice(0, 100);
-                if (platform === "bilibili") {
-                    const id = new URL(context.sourceUrl).pathname.match(/\/video\/(BV[A-Za-z0-9]{10}|av\d+)/)?.[1];
+                if (platform === "bilibili" && !isBilibiliOpus) {
+                    const id = new URL(canonicalUrl).pathname.match(/\/video\/(BV[A-Za-z0-9]{10}|av\d+)/)?.[1];
                     if (id) {
                         const view = await readPublicJson("https://api.bilibili.com/x/web-interface/view?" +
                             (id.startsWith("BV") ? "bvid=" + id : "aid=" + id.slice(2)), signal);
-                        if (view.code === 0 && typeof view.data?.pic === "string")
-                            urls.unshift(view.data.pic);
+                        if (view?.code === 0 && typeof view.data?.pic === "string" && view.data.pic.trim()) {
+                            const normalizedPic = view.data.pic.trim().replace(/^\/\//, "https://").replace(/^http:\/\//i, "https://");
+                            if (!urls.includes(normalizedPic))
+                                urls.unshift(normalizedPic);
+                        }
                     }
                 }
                 if (!urls.length) {
@@ -1263,11 +1364,14 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     // poster URL and image markdown. Reuse the completed local
                     // video and derive a stable first-frame cover so the image
                     // feature can still finish without another page request.
-                    const existingVideo = existingAssets.find(isLocalVideoAsset);
-                    if (existingVideo && !existingAssets.some((file) => AUDIO_ASSET.test(file)))
+                    const knownAssets = [...new Set([...existingAssets, ...diskAssets])];
+                    const existingVideo = knownAssets.find(isLocalVideoAsset);
+                    if (existingVideo && !knownAssets.some((file) => AUDIO_ASSET.test(file)))
                         return await saveVideoCover(context, existingVideo, settings, store, signal);
-                    body = "> 原站未提供可下载图片，已跳过图片采集。";
-                    return { properties, assets, body };
+                    if (platform === "bilibili" && !isBilibiliOpus)
+                        throw new Error("未能获取到 B 站封面图链接，请稍后重试");
+                    const skipReason = "原站未提供可下载图片，已跳过图片采集。";
+                    return { properties, assets, body: `> ${skipReason}`, skipped: true, skipReason };
                 }
                 let failed = 0;
                 let remaining = settings.maxBytes;
@@ -1275,7 +1379,7 @@ export async function collect(context: TaskContext, feature: Feature, settings: 
                     signal.throwIfAborted();
                     progress(`下载图片 ${i + 1}/${urls.length}`);
                     try {
-                        const response = await readPublicImage(url, signal, context.sourceUrl);
+                        const response = await readPublicImage(url, signal, canonicalUrl);
                         const bytes = Buffer.from(response.arrayBuffer);
                         const extension = imageExtension(bytes);
                         if (bytes.length > remaining)
