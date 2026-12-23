@@ -736,4 +736,23 @@ describe("Douyin comment capture and identity guards (ISSUE-01)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("releases the hidden window immediately if aborted while sessions.open is resolving", async () => {
+    const url = "https://www.douyin.com/video/7698659081447329050";
+    const fixture = createDouyinFixture({ initialUrl: url });
+    const controller = new AbortController();
+    fixture.sessions.open.mockImplementationOnce(async () => {
+      controller.abort(new Error("cancelled during open"));
+      return fixture.win;
+    });
+    await expect(
+      sourcePage(
+        fixture.sessions as unknown as SiteSessions,
+        url,
+        controller.signal,
+      ),
+    ).rejects.toThrow("cancelled during open");
+    expect(fixture.sessions.release).toHaveBeenCalledWith(fixture.win);
+    expect(fixture.win.loadURL).not.toHaveBeenCalled();
+  });
 });

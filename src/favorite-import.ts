@@ -216,42 +216,44 @@ type FavoriteScriptRunner = (stage: string, scriptExpr: string, args?: unknown[]
 export async function loadFavoriteItems(platform: FavoritePlatform, sessions: SiteSessions, signal: AbortSignal, onPage: (progress: FavoriteProgress) => Promise<void>, onStatus?: (message: string) => void): Promise<void> {
     signal.throwIfAborted();
     const win = await sessions.open(platform, false), web = win.webContents as FavoriteWebContents;
-    const consoleCapture = attachConsoleCapture(web);
     const stop = () => sessions.release(win);
-    signal.addEventListener('abort', stop, { once: true });
-    const run: FavoriteScriptRunner = async (stage, scriptExpr, args = [], timeoutMs = 20000) => {
-        signal.throwIfAborted();
-        if (!sessions.allowed(platform, web.getURL())) throw new Error('收藏页面已离开原站，读取已停止');
-        if (platform !== 'bilibili') {
-            const wrapped = buildRendererScript(stage, scriptExpr, args);
-            const evaluated = object(await withAbort(web.debugger.sendCommand('Runtime.evaluate', {
-                expression: wrapped, awaitPromise: true, returnByValue: true,
-            }), AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])));
-            if (Object.prototype.hasOwnProperty.call(evaluated, 'result')) {
-                const exception = object(evaluated.exceptionDetails);
-                if (Object.keys(exception).length) throw new Error(text(object(exception.exception).description) || '原站页面脚本执行失败');
-                return unwrapRendererResult(stage, object(evaluated.result).value, () => consoleCapture.errors());
-            }
-        }
-        for (let attempt = 0; ; attempt++) {
-            try {
-                return await withAbort(
-                    executeRendererScript(web, stage, scriptExpr, args, () => consoleCapture.errors()),
-                    AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-                );
-            } catch (error) {
-                if (error instanceof RendererScriptError) throw error;
-                const failure = error instanceof Error ? error : new Error('收藏页面脚本执行失败');
-                const retryable = isTransientRendererError(error)
-                    || /Script failed to execute|收藏页面脚本执行失败/i.test(failure.message);
-                if (signal.aborted || attempt >= 3 || !retryable) throw failure;
-                await delay(350, signal);
-                if (!sessions.allowed(platform, web.getURL())) throw failure;
-            }
-        }
-    };
-    const navigate = async (url: string) => { signal.throwIfAborted(); await withAbort(win.loadURL(url), AbortSignal.any([signal, AbortSignal.timeout(30000)])); };
+    let consoleCapture: ReturnType<typeof attachConsoleCapture> | undefined;
     try {
+        signal.addEventListener('abort', stop, { once: true });
+        if (signal.aborted) { stop(); signal.throwIfAborted(); }
+        consoleCapture = attachConsoleCapture(web);
+        const run: FavoriteScriptRunner = async (stage, scriptExpr, args = [], timeoutMs = 20000) => {
+            signal.throwIfAborted();
+            if (!sessions.allowed(platform, web.getURL())) throw new Error('收藏页面已离开原站，读取已停止');
+            if (platform !== 'bilibili') {
+                const wrapped = buildRendererScript(stage, scriptExpr, args);
+                const evaluated = object(await withAbort(web.debugger.sendCommand('Runtime.evaluate', {
+                    expression: wrapped, awaitPromise: true, returnByValue: true,
+                }), AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])));
+                if (Object.prototype.hasOwnProperty.call(evaluated, 'result')) {
+                    const exception = object(evaluated.exceptionDetails);
+                    if (Object.keys(exception).length) throw new Error(text(object(exception.exception).description) || '原站页面脚本执行失败');
+                    return unwrapRendererResult(stage, object(evaluated.result).value, () => consoleCapture?.errors() ?? []);
+                }
+            }
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    return await withAbort(
+                        executeRendererScript(web, stage, scriptExpr, args, () => consoleCapture?.errors() ?? []),
+                        AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+                    );
+                } catch (error) {
+                    if (error instanceof RendererScriptError) throw error;
+                    const failure = error instanceof Error ? error : new Error('收藏页面脚本执行失败');
+                    const retryable = isTransientRendererError(error)
+                        || /Script failed to execute|收藏页面脚本执行失败/i.test(failure.message);
+                    if (signal.aborted || attempt >= 3 || !retryable) throw failure;
+                    await delay(350, signal);
+                    if (!sessions.allowed(platform, web.getURL())) throw failure;
+                }
+            }
+        };
+        const navigate = async (url: string) => { signal.throwIfAborted(); await withAbort(win.loadURL(url), AbortSignal.any([signal, AbortSignal.timeout(30000)])); };
         if (platform === 'bilibili') {
             await navigate('https://www.bilibili.com/');
             const get = async (url: string) => object(await run('favorite-request-json', REQUEST_JSON_SCRIPT, [url]));
@@ -278,7 +280,7 @@ export async function loadFavoriteItems(platform: FavoritePlatform, sessions: Si
             }
         } else await readSignedFavorites(platform, sessions, win, run, navigate, signal, onPage, onStatus);
     } finally {
-        consoleCapture.detach();
+        consoleCapture?.detach();
         signal.removeEventListener('abort', stop);
         sessions.release(win);
     }

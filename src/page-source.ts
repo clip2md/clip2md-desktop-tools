@@ -180,12 +180,12 @@ export async function sourcePage(
   const target = sessions.targetFor(url);
   signal.throwIfAborted();
   const win = await sessions.open(target, false);
-  const consoleCapture = attachConsoleCapture(
-    win.webContents as RendererWebContents,
-  );
-  const getConsoleErrors = () => consoleCapture.errors();
+  const stop = () => sessions.release(win);
+  let consoleCapture: ReturnType<typeof attachConsoleCapture> | undefined;
+  const getConsoleErrors = () => consoleCapture?.errors() ?? [];
   let httpStatus: number | undefined;
   let attached = false;
+  let trackingNavigation = false;
   const capturedMediaUrls: string[] = [];
   const bodies: Promise<void>[] = [];
   let received = 0;
@@ -256,12 +256,6 @@ export async function sourcePage(
     platform === "zsxq" ||
     platform === "taobao" ||
     platform === "douyin";
-  if (trackNavigation) {
-    win.webContents.on("did-navigate", navigated);
-    win.webContents.on("did-redirect-navigation", redirected);
-  }
-  const stop = () => sessions.release(win);
-  signal.addEventListener("abort", stop, { once: true });
   const captureNetworkMedia = [
     "douyin",
     "twitter",
@@ -302,6 +296,19 @@ export async function sourcePage(
     });
   };
   try {
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) {
+      stop();
+      signal.throwIfAborted();
+    }
+    consoleCapture = attachConsoleCapture(
+      win.webContents as RendererWebContents,
+    );
+    if (trackNavigation) {
+      win.webContents.on("did-navigate", navigated);
+      win.webContents.on("did-redirect-navigation", redirected);
+      trackingNavigation = true;
+    }
     if (onCommentBatch || captureNetworkMedia || platform === "zsxq") {
       win.webContents.debugger.attach("1.3");
       attached = true;
@@ -810,12 +817,17 @@ export async function sourcePage(
       // Keep that credential in a separate official page, matching the page
       // boundary used by qiaomu-clipper.
       const yuanbao = await sessions.open("wechat-channel", false);
-      const yuanbaoConsole = attachConsoleCapture(
-        yuanbao.webContents as RendererWebContents,
-      );
       const stopYuanbao = () => sessions.release(yuanbao);
-      signal.addEventListener("abort", stopYuanbao, { once: true });
+      let yuanbaoConsole: ReturnType<typeof attachConsoleCapture> | undefined;
       try {
+        signal.addEventListener("abort", stopYuanbao, { once: true });
+        if (signal.aborted) {
+          stopYuanbao();
+          signal.throwIfAborted();
+        }
+        yuanbaoConsole = attachConsoleCapture(
+          yuanbao.webContents as RendererWebContents,
+        );
         await withAbort(yuanbao.loadURL("https://yuanbao.tencent.com/"), signal);
         const parsedResponse = await executePageScript<Record<string, unknown>>(
           yuanbao.webContents,
@@ -823,7 +835,7 @@ export async function sourcePage(
           REQUEST_WECHAT_FINDER_PLAYABLE_SCRIPT,
           [shareUrl],
           signal,
-          () => yuanbaoConsole.errors(),
+          () => yuanbaoConsole?.errors() ?? [],
         );
         const parsed = wechatChannelsPlayableFromParse(parsedResponse);
         if (parsed.state === "login") {
@@ -840,12 +852,17 @@ export async function sourcePage(
           throw new Error("腾讯元宝返回的视频号播放地址无效");
         }
         const player = await sessions.open("wechat-channel", false);
-        const playerConsole = attachConsoleCapture(
-          player.webContents as RendererWebContents,
-        );
         const stopPlayer = () => sessions.release(player);
-        signal.addEventListener("abort", stopPlayer, { once: true });
+        let playerConsole: ReturnType<typeof attachConsoleCapture> | undefined;
         try {
+          signal.addEventListener("abort", stopPlayer, { once: true });
+          if (signal.aborted) {
+            stopPlayer();
+            signal.throwIfAborted();
+          }
+          playerConsole = attachConsoleCapture(
+            player.webContents as RendererWebContents,
+          );
           await withAbort(player.loadURL(parsed.address), signal);
           const detailResponse = await executePageScript<
             Record<string, unknown>
@@ -855,7 +872,7 @@ export async function sourcePage(
             REQUEST_WECHAT_FINDER_FEED_SCRIPT,
             [parsed.address],
             signal,
-            () => playerConsole.errors(),
+            () => playerConsole?.errors() ?? [],
           );
           const status = Number(detailResponse.status || 0);
           if (
@@ -873,12 +890,12 @@ export async function sourcePage(
           const node = `<script type="application/json" data-clip2md-live-state="wechat-finder">${JSON.stringify(detailResponse).replace(/</g, "\\u003c")}</script>`;
           snapshot.html += node;
         } finally {
-          playerConsole.detach();
+          playerConsole?.detach();
           signal.removeEventListener("abort", stopPlayer);
           sessions.release(player);
         }
       } finally {
-        yuanbaoConsole.detach();
+        yuanbaoConsole?.detach();
         signal.removeEventListener("abort", stopYuanbao);
         sessions.release(yuanbao);
       }
@@ -1093,8 +1110,8 @@ export async function sourcePage(
     }
     return snapshot;
   } finally {
-    consoleCapture.detach();
-    if (trackNavigation) {
+    consoleCapture?.detach();
+    if (trackingNavigation) {
       win.webContents.removeListener("did-navigate", navigated);
       win.webContents.removeListener("did-redirect-navigation", redirected);
     }

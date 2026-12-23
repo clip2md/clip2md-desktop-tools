@@ -176,6 +176,11 @@ function openExternal(value: string): void {
     /* The host may not expose Electron shell; the login window remains usable. */
   }
 }
+function muteBackgroundWindow(win: SiteWindow): void {
+  try {
+    if (!win.isDestroyed()) win.webContents?.setAudioMuted?.(true);
+  } catch { /* The native window may already be gone. */ }
+}
 export interface SiteRuntime {
   BrowserWindow: new (options: Record<string, unknown>) => SiteWindow;
   session: { fromPartition(name: string): SiteSession };
@@ -724,58 +729,74 @@ export class SiteSessions {
       },
     });
     this.windows.add(win);
-    win.webContents.setUserAgent?.(LOGIN_USER_AGENT);
-    // Restore each allowed frame independently. Lizhi's listener token lives in
-    // a Taco subframe whose origin differs from the main login application.
-    // One reload makes the site's startup code consume the restored value.
-    if (this.hasLocalStorageAuthorization(platform)) {
-      let restoring = false;
-      const restore = async () => {
-        if (restoring || win.isDestroyed()) return;
-        restoring = true;
-        try {
-          const stored = this.savedState(platform).storages;
-          const frames = frameTree(win.webContents.mainFrame as FrameLike | undefined);
-          if (!frames.length && typeof win.webContents.executeJavaScript === 'function')
-            frames.push({ url: win.webContents.getURL?.(), executeJavaScript: win.webContents.executeJavaScript.bind(win.webContents) });
-          for (const frame of frames.slice(0, 12)) {
-            const url = frame.url;
-            if (typeof url !== 'string' || !this.allowed(platform, url) ||
-                typeof frame.executeJavaScript !== 'function') continue;
-            const state = stored.find(item => item.origin === new URL(url).origin);
-            if (!state || !this.allowed(platform, state.origin + '/')) continue;
-            await frame.executeJavaScript(RESTORE_LOCAL_STORAGE(state.values), false);
-          }
-        } catch { /* Cookie restoration already reports damaged credentials. */ }
-        finally { restoring = false; }
-      };
-      win.webContents.on('dom-ready', () => { void restore(); });
-      win.webContents.on('did-frame-finish-load', () => { void restore(); });
-    }
-    win.webContents.setWindowOpenHandler((details: { url?: string }) => {
-      if (typeof details.url === "string" && (this.allowed(platform, details.url) || this.allowedOAuth(platform, details.url))) {
-        if (usesExternalGoogleOAuth(platform) && this.hasBrowserCookieProvider() && googleOAuthUrl(details.url)) openExternal(details.url);
-        else void win.loadURL(details.url);
+    try {
+      if (!show) {
+        // Hidden capture windows load third-party pages that may autoplay
+        // video or audio. Mute at the Chromium WebContents layer before any
+        // navigation and re-assert on navigation/playback without blocking
+        // player initialization or affecting downloaded media tracks.
+        muteBackgroundWindow(win);
+        const enforceMute = () => muteBackgroundWindow(win);
+        win.webContents.on?.('did-start-navigation', enforceMute);
+        win.webContents.on?.('dom-ready', enforceMute);
+        win.webContents.on?.('media-started-playing', enforceMute);
       }
-      return { action: "deny" };
-    });
-    win.on("closed", () => this.windows.delete(win));
-    // Obsidian installs an app-page navigation handler on every WebContents.
-    // It cancels source-site reloads and opens them externally, so Douyin's
-    // initial cookie challenge remains an empty document. Replace that handler
-    // only on this owned, sandboxed window with our site-specific policy.
-    win.webContents.removeAllListeners('will-navigate');
-    for (const name of ["will-navigate", "will-redirect"])
-      win.webContents.on(
-        name,
-        (event: { preventDefault(): void }, url: string) => {
-          if (usesExternalGoogleOAuth(platform) && this.hasBrowserCookieProvider() && googleOAuthUrl(url)) {
-            event.preventDefault();
-            openExternal(url);
-          } else if (!this.allowed(platform, url) && !this.allowedOAuth(platform, url)) event.preventDefault();
-        },
-      );
-    return win;
+      win.webContents.setUserAgent?.(LOGIN_USER_AGENT);
+      // Restore each allowed frame independently. Lizhi's listener token lives in
+      // a Taco subframe whose origin differs from the main login application.
+      // One reload makes the site's startup code consume the restored value.
+      if (this.hasLocalStorageAuthorization(platform)) {
+        let restoring = false;
+        const restore = async () => {
+          if (restoring || win.isDestroyed()) return;
+          restoring = true;
+          try {
+            const stored = this.savedState(platform).storages;
+            const frames = frameTree(win.webContents.mainFrame as FrameLike | undefined);
+            if (!frames.length && typeof win.webContents.executeJavaScript === 'function')
+              frames.push({ url: win.webContents.getURL?.(), executeJavaScript: win.webContents.executeJavaScript.bind(win.webContents) });
+            for (const frame of frames.slice(0, 12)) {
+              const url = frame.url;
+              if (typeof url !== 'string' || !this.allowed(platform, url) ||
+                  typeof frame.executeJavaScript !== 'function') continue;
+              const state = stored.find(item => item.origin === new URL(url).origin);
+              if (!state || !this.allowed(platform, state.origin + '/')) continue;
+              await frame.executeJavaScript(RESTORE_LOCAL_STORAGE(state.values), false);
+            }
+          } catch { /* Cookie restoration already reports damaged credentials. */ }
+          finally { restoring = false; }
+        };
+        win.webContents.on('dom-ready', () => { void restore(); });
+        win.webContents.on('did-frame-finish-load', () => { void restore(); });
+      }
+      win.webContents.setWindowOpenHandler((details: { url?: string }) => {
+        if (typeof details.url === "string" && (this.allowed(platform, details.url) || this.allowedOAuth(platform, details.url))) {
+          if (usesExternalGoogleOAuth(platform) && this.hasBrowserCookieProvider() && googleOAuthUrl(details.url)) openExternal(details.url);
+          else void win.loadURL(details.url);
+        }
+        return { action: "deny" };
+      });
+      win.on("closed", () => this.windows.delete(win));
+      // Obsidian installs an app-page navigation handler on every WebContents.
+      // It cancels source-site reloads and opens them externally, so Douyin's
+      // initial cookie challenge remains an empty document. Replace that handler
+      // only on this owned, sandboxed window with our site-specific policy.
+      win.webContents.removeAllListeners('will-navigate');
+      for (const name of ["will-navigate", "will-redirect"])
+        win.webContents.on(
+          name,
+          (event: { preventDefault(): void }, url: string) => {
+            if (usesExternalGoogleOAuth(platform) && this.hasBrowserCookieProvider() && googleOAuthUrl(url)) {
+              event.preventDefault();
+              openExternal(url);
+            } else if (!this.allowed(platform, url) && !this.allowedOAuth(platform, url)) event.preventDefault();
+          },
+        );
+      return win;
+    } catch (error) {
+      this.release(win);
+      throw error;
+    }
   }
   private allowedOAuth(platform: LoginPlatform, value: string): boolean {
     try {
@@ -952,7 +973,16 @@ export class SiteSessions {
     }
   }
   release(win: SiteWindow): void {
-    try { if (!win.isDestroyed()) win.destroy(); } catch { /* The native window may already be gone. */ }
+    try {
+      if (!win.isDestroyed()) {
+        muteBackgroundWindow(win);
+        try { win.webContents?.stop?.(); } catch { /* Ignore stop errors during teardown. */ }
+        try {
+          if (win.webContents?.debugger?.isAttached?.()) win.webContents.debugger.detach();
+        } catch { /* Debugger may already be detached. */ }
+        win.destroy();
+      }
+    } catch { /* The native window may already be gone. */ }
     this.windows.delete(win);
   }
   close(): Promise<void> {

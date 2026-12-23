@@ -53,12 +53,15 @@ export const ZSXQ_PLAYERS_SCRIPT = `async function zsxqPlayers(topicId) {
   for (const player of root.querySelectorAll('video,audio')) {
     if (!player.getClientRects().length || player.closest('app-comment,app-comment-item,[class*="comment-list"],[class*="reply-list"],[class*="referenced-topic"]')) continue;
     player.muted=true;
+    player.volume=0;
     if (!player.currentSrc) {
       player.load();
       try {
         await Promise.race([player.play(), new Promise((resolve) => setTimeout(resolve, 2000))]);
-        player.pause();
       } catch {}
+      finally {
+        try { player.pause(); } catch {}
+      }
     }
     const src = player.getAttribute('data-src') || player.currentSrc || (player.querySelector('source') && player.querySelector('source').src) || player.src;
     const id = player.dataset.videoId || player.dataset.audioId || player.dataset.mediaId;

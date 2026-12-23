@@ -146,6 +146,17 @@ describe('current account identity',()=>{
         await readAccountProfile(sessions as unknown as SiteSessions,'xiaohongshu',controller.signal);
         expect(release).toHaveBeenCalledWith(window);
     });
+    it('immediately releases the hidden window when a rendered nickname lookup is aborted during loadURL',async()=>{
+        const controller=new AbortController(),release=vi.fn();
+        const window={isDestroyed:()=>false,loadURL:vi.fn(()=>new Promise<void>(()=>{})),webContents:{executeJavaScript:vi.fn(async()=>'never')}} as unknown as SiteWindow;
+        const sessions={hasStoredAuthorization:()=>true,hasLocalStorageAuthorization:()=>false,authorizedCookies:async()=>[{name:'SUB',value:'session',domain:'.weibo.com',path:'/'}],open:async()=>window,release};
+        const pending=readAccountProfile(sessions as unknown as SiteSessions,'weibo',controller.signal);
+        await vi.waitFor(()=>expect(window.loadURL).toHaveBeenCalledWith('https://weibo.com/'));
+        controller.abort();
+        expect(await pending).toEqual({state:'authenticated',nickname:'weibo.com',sessionOnly:true});
+        expect(release).toHaveBeenCalledWith(window);
+        expect(window.webContents.executeJavaScript).not.toHaveBeenCalled();
+    });
 });
 
 it('does not trust Taobao visitor cookies, an expired buyer session or cookies from another domain',async()=>{

@@ -94,25 +94,42 @@ function cookieNickname(platform:LoginPlatform,cookies:Awaited<ReturnType<SiteSe
     } catch {/* UserName is commonly a plain cookie value. */}
     return nickname(raw);
 }
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('已取消'));
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('已取消'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+            (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error instanceof Error ? error : new Error(String(error))); },
+        );
+    });
+}
 async function renderedNickname(sessions:SiteSessions, platform:LoginPlatform, signal:AbortSignal):Promise<string> {
     const selector=genericNicknameSelectors[platform]||'';
     if (!selector) return '';
+    if (signal.aborted) return '';
     const win=await sessions.open(platform,false);
+    const stop=()=>sessions.release(win);
     try {
+        signal.addEventListener('abort',stop,{once:true});
+        if (signal.aborted) { stop(); return ''; }
+        await raceAbort(win.loadURL(genericProfilePage(platform)),signal);
         signal.throwIfAborted();
-        await win.loadURL(genericProfilePage(platform));
-        signal.throwIfAborted();
-        const value=await (win.webContents as ProfileWebContents).executeJavaScript(`(() => {
+        const value=await raceAbort((win.webContents as ProfileWebContents).executeJavaScript(`(() => {
             const selectors=${JSON.stringify(selector)};
             for (const el of document.querySelectorAll(selectors)) {
                 const text=(el.getAttribute('aria-label')||el.textContent||'').replace(/\\s+/g,' ').trim();
                 if (text && !/^登录(?:\\s|$)/.test(text)) return text;
             }
             return '';
-        })()`,false);
+        })()`,false),signal);
         return nickname(value);
     } catch { return ''; }
-    finally { sessions.release(win); }
+    finally {
+        signal.removeEventListener('abort',stop);
+        sessions.release(win);
+    }
 }
 export async function readAccountProfile(sessions:SiteSessions,platform:LoginPlatform,signal:AbortSignal):Promise<AccountProfile> {
     signal.throwIfAborted();

@@ -15,6 +15,8 @@ function fixture(loginTimeoutMs = 30000) {
     url: string; destroyed: boolean; loadURL: ReturnType<typeof vi.fn>;
     webContents: EventEmitter & {
       executeJavaScript: ReturnType<typeof vi.fn>;
+      setAudioMuted: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
       mainFrame?: { url: string; executeJavaScript: ReturnType<typeof vi.fn>; frames: unknown[] };
     };
     show: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn>;
@@ -54,6 +56,7 @@ function fixture(loginTimeoutMs = 30000) {
       url = 'about:blank';
       webContents = Object.assign(new EventEmitter(), {
         setWindowOpenHandler: vi.fn(), setUserAgent: vi.fn(), getURL: () => this.url,
+        setAudioMuted: vi.fn(), stop: vi.fn(),
         executeJavaScript: vi.fn(async () => ({})),
       });
       show = vi.fn();
@@ -745,4 +748,93 @@ it('saves Taobao login only after manual confirmation, shares it with Tmall, res
   expect(f.sessions.hasStoredAuthorization('taobao')).toBe(false);
   expect(await f.sessions.cookieLoginProfile('taobao')).toBeUndefined();
   await f.sessions.close();
+});
+
+describe('background window audio muting and teardown (P1-07)', () => {
+  it('mutes hidden capture windows before navigation and re-asserts mute on navigation and media playback', async () => {
+    const f = fixture();
+    await f.sessions.setScope('scope-a');
+    const hidden = await f.sessions.open('douyin', false);
+    const web = f.windows[0].webContents;
+    expect(f.options[0].show).toBe(false);
+    expect(web.setAudioMuted).toHaveBeenCalledTimes(1);
+    expect(web.setAudioMuted).toHaveBeenLastCalledWith(true);
+
+    web.emit('did-start-navigation');
+    web.emit('dom-ready');
+    web.emit('media-started-playing');
+    expect(web.setAudioMuted).toHaveBeenCalledTimes(4);
+    expect(web.setAudioMuted.mock.calls.every(([muted]) => muted === true)).toBe(true);
+
+    f.sessions.release(hidden);
+    await f.sessions.close();
+  });
+
+  it('does not force-mute visible interactive login windows on open', async () => {
+    const f = fixture();
+    await f.sessions.setScope('scope-a');
+    const visible = await f.sessions.open('youtube', true);
+    const web = f.windows[0].webContents;
+    expect(f.options[0].show).toBe(true);
+    expect(web.setAudioMuted).not.toHaveBeenCalled();
+
+    web.emit('media-started-playing');
+    expect(web.setAudioMuted).not.toHaveBeenCalled();
+
+    f.sessions.release(visible);
+    await f.sessions.close();
+  });
+
+  it('mutes, stops loading, detaches an attached debugger, and destroys the window on release', async () => {
+    const f = fixture();
+    await f.sessions.setScope('scope-a');
+    const win = await f.sessions.open('bilibili', false);
+    const order: string[] = [];
+    const detach = vi.fn(() => { order.push('detach'); });
+    const web = f.windows[0].webContents;
+    web.setAudioMuted.mockImplementation((muted: boolean) => { order.push(`mute:${muted}`); });
+    web.stop.mockImplementation(() => { order.push('stop'); });
+    Object.assign(web, { debugger: { isAttached: vi.fn(() => true), detach } });
+    const originalDestroy = win.destroy.bind(win);
+    vi.spyOn(win, 'destroy').mockImplementation(() => {
+      order.push('destroy');
+      originalDestroy();
+    });
+
+    f.sessions.release(win);
+    expect(order).toEqual(['mute:true', 'stop', 'detach', 'destroy']);
+    expect(win.isDestroyed()).toBe(true);
+
+    // Repeated release must be an idempotent no-op.
+    f.sessions.release(win);
+    expect(order).toEqual(['mute:true', 'stop', 'detach', 'destroy']);
+    await f.sessions.close();
+  });
+
+  it('releases the native window immediately if open() fails during setup', async () => {
+    const f = fixture();
+    await f.sessions.setScope('scope-a');
+    const originalSession = f.sessions.session.bind(f.sessions);
+    vi.spyOn(f.sessions, 'session').mockImplementation(async (platform) => {
+      const s = await originalSession(platform);
+      return s;
+    });
+    const winPromise = (async () => {
+      const runtime = (f.sessions as unknown as { runtime: () => SiteRuntime }).runtime();
+      const BaseWindow = runtime.BrowserWindow;
+      runtime.BrowserWindow = class extends BaseWindow {
+        constructor(opts: Record<string, unknown>) {
+          super(opts);
+          this.webContents.setWindowOpenHandler.mockImplementation(() => {
+            throw new Error('setup failed');
+          });
+        }
+      };
+      return f.sessions.open('douyin', false);
+    })();
+    await expect(winPromise).rejects.toThrow('setup failed');
+    expect(f.windows[0].destroyed).toBe(true);
+    expect(f.windows[0].webContents.setAudioMuted).toHaveBeenCalledWith(true);
+    await f.sessions.close();
+  });
 });
